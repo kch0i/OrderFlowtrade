@@ -1,0 +1,30 @@
+【 富途 API 实时行情源 (WebSocket / Snapshot) 】
+                                           │
+         ┌─────────────────────────────────┴─────────────────────────────────┐
+         ▼ (毫秒级 Tick / Order Book)                                         ▼ (盘前 Snapshot / 15分钟抽样)
+【 QQQ 正股微观数据流 】                                              【 QQQ 期权链数据流 】
+   - 逐笔成交 (Price, Volume, Direction)                                 - 1,572 个合约的静态持仓量 (OI)
+   - 十档盘口摆盘 (Bid1-10 / Ask1-10)                                    - 锚定价外/平值期权 IV 抽样
+         │                                                                   │
+         ▼ (计算层: micro_analyzer.py)                                       ▼ (计算层: gex_calculator.py)
+ 1. 计算 OBI (盘口瞬时失衡度)                                          1. 本地 BS 引擎秒级重算所有合约 Gamma
+ 2. 计算 OFI (挂单流不平衡量)                                          2. 矢量求和得出 Total GEX 曲线
+ 3. 计算 VPIN (知情交易者有毒订单流)                                   3. 动态定位全局 Zero Gamma Flip Point
+         │                                                                   │
+         └─────────────────────────────────┬─────────────────────────────────┘
+                                           ▼
+                            【 历史分位数动态归一化 (Context) 】
+                             - 将 VPIN/OFI 转化为 30日历史 Percentile
+                                           │
+                                           ▼
+                        【 特征矩阵构建 (Feature Matrix JSON) 】
+                   { Spot_At_GEX_Wall, VPIN_Percentile, OFI_Trend, ... }
+                                           │
+                                           ▼
+                        【 双通道 LLM 决策中枢 (DeepSeek + Gemini) 】
+                                           │
+                ┌──────────────────────────┴──────────────────────────┐
+                ▼ (满足多头买方条件)                                   ▼ (满足空头/对冲条件)
+         【 策略执行: 买入/做多 】                               【 策略执行: 卖出/对冲 】
+    - 突破突破: 买入单腿 OTM Call                         - 动能衰竭: 卖出单腿 Put 避险
+    - 波动率爆发: 顺势构建 Strangle/Straddle               - 机构拦截: 构建 Vertical Spread 锁利
