@@ -43,18 +43,9 @@ class Settings(BaseSettings):
     FUTU_IS_SIMULATE: bool = Field(default=True, description="是否使用模拟盘账户")
     
     # 3. 算法参数与采样频次
-    IV_SAMPLING_INTERVAL_SEC: int = Field(default=900, ge=1, description="IV 漂移采样的间隔秒数")
+    IV_SAMPLING_INTERVAL_SEC: int = Field(default=900, ge=60, description="IV 漂移采样的间隔秒数（默认 15 分钟）")
     VPIN_BUCKET_VOLUME: int = Field(default=10000, ge=1000, description="VPIN 桶的固定成交股数体积 V")
     HISTORICAL_NORM_DAYS: int = Field(default=30, ge=7, le=90, description="指标历史分位数归一化参考天数")
-
-    # 3.1 数据保留策略（防止 storage.db 无限膨胀）
-    DATA_RETENTION_TICKER_DAYS: int = Field(default=90, ge=7, description="逐笔成交历史保留天数")
-    DATA_RETENTION_QUOTES_DAYS: int = Field(default=365, ge=30, description="行情报价历史保留天数")
-    DATA_RETENTION_METRICS_DAYS: int = Field(default=365, ge=30, description="微观指标历史保留天数")
-    DATA_RETENTION_GEX_DAYS: int = Field(default=365, ge=30, description="GEX 快照历史保留天数")
-    DATA_RETENTION_ORDERBOOK_DAYS: int = Field(default=90, ge=7, description="摆盘快照历史保留天数")
-    DATA_RETENTION_SIGNALS_DAYS: int = Field(default=365, ge=30, description="信号触发历史保留天数")
-    DATA_RETENTION_STRATEGY_DAYS: int = Field(default=365, ge=30, description="策略推荐历史保留天数")
     
     # 4. 企业微信限流参数 (Token Bucket)
     WECHAT_WEBHOOK_URL: str = Field(default="", description="企业微信机器人 Webhook 地址")
