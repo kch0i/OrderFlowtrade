@@ -6,15 +6,25 @@ import { DailyTradeStats } from './DailyTradeStats';
 
 interface TickerColumnProps {
   ticks: TickerTick[] | null;
+  tickerCode?: string;  // 当前活跃标的代码，切换时重置累计数据
 }
 
 type TabId = 'tape' | 'stats';
 
-export const TickerColumn: React.FC<TickerColumnProps> = ({ ticks }) => {
+export const TickerColumn: React.FC<TickerColumnProps> = ({ ticks, tickerCode }) => {
   const [activeTab, setActiveTab] = useState<TabId>('tape');
   const accumulatedRef = useRef<TickerTick[]>([]);
   const seenRef = useRef<Set<number>>(new Set());
   const lastSeqRef = useRef<number>(0);
+  const lastTickerRef = useRef<string>('');
+
+  // 标的切换时清空累计数据，避免新旧标的的数据混合
+  if (tickerCode && tickerCode !== lastTickerRef.current) {
+    accumulatedRef.current = [];
+    seenRef.current = new Set();
+    lastSeqRef.current = 0;
+    lastTickerRef.current = tickerCode;
+  }
 
   // Accumulate ticks for daily stats (deduplicate by sequence)
   if (ticks && ticks.length > 0) {

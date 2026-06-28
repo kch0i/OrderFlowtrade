@@ -39,6 +39,30 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 1.1 挂载 Data Manager REST API 路由
+from backend.api.data_manager import router as dm_router
+app.include_router(dm_router)
+
+# 1.2 挂载 Analytics REST API 路由
+from backend.api.analytics import router as analytics_router
+app.include_router(analytics_router)
+
+# 1.3 挂载 Charts REST API 路由
+from backend.api.charts import router as charts_router
+app.include_router(charts_router)
+
+# 1.4 挂载 Backtest REST API 路由
+from backend.api.backtest import router as backtest_router
+app.include_router(backtest_router)
+
+# 1.5 挂载 Options Flow REST API 路由
+from backend.api.options_flow import router as options_flow_router
+app.include_router(options_flow_router)
+
+# 1.6 挂载 Reviews REST API 路由
+from backend.api.reviews import router as reviews_router
+app.include_router(reviews_router)
+
 
 import math
 
@@ -57,6 +81,8 @@ def clean_nans(data: Any) -> Any:
         return val
     elif isinstance(data, (int, np.integer)):
         return int(data)
+    elif data is None:
+        return None
     elif pd.isna(data):
         return 0.0
     return data
@@ -454,7 +480,7 @@ async def startup_event():
             df_prep['option'] = raw_chain['code']
             
             # 动态读取当前实际股价，作为微笑 IV 和持仓分布自举的中心锚
-            current_spot = futu_manager.market_state.get("spot_price", 450.0)
+            current_spot = futu_manager.qqq_state.get("spot_price", 450.0)
 
             # 解析期权行权价 K 以支持精准数学分布
             strikes = []
@@ -494,13 +520,14 @@ async def startup_event():
         with db_provider.get_lock():
             conn = db_provider.get_connection()
             # 检查 micro_metrics_history 时序表数据是否足够 (>=100条)
-            cnt = conn.execute("SELECT COUNT(*) FROM micro_metrics_history").fetchone()[0]
+            cnt = conn.execute("SELECT COUNT(*) FROM micro_metrics_history WHERE source = 'live'").fetchone()[0]
             if cnt >= 100:
-                logger.info(f"[STARTUP] [INFO] 物理时序充足（共有 {cnt} 行数据），开始从 DB 校准 CDF...")
+                logger.info(f"[STARTUP] [INFO] 物理时序充足（共有 {cnt} 行 live 数据），开始从 DB 校准 CDF...")
                 df_metrics = conn.execute("""
-                    SELECT ofi, obi, vpin 
-                    FROM micro_metrics_history 
+                    SELECT ofi, obi, vpin
+                    FROM micro_metrics_history
                     WHERE timestamp >= NOW() - INTERVAL 30 DAY
+                      AND (source = 'live' OR source IS NULL)
                 """).df()
                 if not df_metrics.empty:
                     quantile_normalizer.update_cdf_cache("ofi", df_metrics["ofi"].dropna().tolist())
@@ -544,6 +571,19 @@ async def startup_event():
 
     # 广播初始服务状态（全部 STOPPED）给所有已连接客户端
     await service_manager._broadcast_status()
+
+    # 2.7 启动数据保留策略清理后台任务（每 6 小时执行一次清理）
+    async def data_retention_loop():
+        """后台数据保留清理任务：每 6 小时自动清理超期数据，防止 storage.db 无限膨胀"""
+        while True:
+            await asyncio.sleep(21600)  # 6 小时 = 21600 秒
+            try:
+                db_provider.run_data_retention_cleanup()
+            except Exception as e:
+                logger.error(f"[RETENTION] 数据保留清理异常: {e}")
+
+    asyncio.create_task(data_retention_loop())
+
     logger.info("[STARTUP] [INFO] 🟢 系统基础架构初始化完毕，服务处于待机模式。请通过前端开关启动所需服务。")
 
 
@@ -576,113 +616,130 @@ _MARKET_SLEEP_SEC = 30  # 非交易时段休眠间隔
 
 async def metrics_calculation_loop():
     """
-    【双核之一】500ms 高频微观不平衡指标清洗、仿真计算与分位数归一化广播主循环
+    【双核之一】500ms 高频微观不平衡指标清洗、仿真计算与分位数归一化广播主循环。
+    遍历所有活跃标的，分别广播其 spot_price + OFI/OBI/VPIN/CVD。
     """
     logger.info("[METRICS_LOOP] [INFO] 500ms 市场微观结构计算广播协程已进入主循环。")
     while True:
         try:
-            # 非交易时段休眠，不做数据获取
             if not _is_market_hours():
                 await asyncio.sleep(_MARKET_SLEEP_SEC)
                 continue
 
             is_connected = (futu_manager.state == FutuState.CONNECTED)
-            
-            # 1. 取得绝对数值
-            if is_connected:
-                # 连线状态下，读取物理 Handler 写入的真实指标
-                spot_price = futu_manager.market_state.get("spot_price", 450.25)
-                ofi = futu_manager.market_state.get("ofi", 0.0)
-                obi = futu_manager.market_state.get("obi", 0.0)
-                vpin = futu_manager.market_state.get("vpin", 0.35)
-                iv_shift = futu_manager.market_state.get("iv_shift", 1.0)
-            else:
-                # 离线（仿真调试）状态下，对行情数据链执行极其逼真的高保真蒙特卡洛/随机漫步仿真
-                current_spot = futu_manager.market_state.get("spot_price", 450.25)
-                # 正股股价仿真：几何布朗运动 (GBM)，无飘移，单步标准差 0.04%
-                new_spot = current_spot * (1.0 + np.random.normal(0.0, 0.0004))
-                
-                # OBI 挂单不平衡度仿真：Ornstein-Uhlenbeck 极速均值回归模型，均值0，带有 0.8 的高黏性
-                current_obi = futu_manager.market_state.get("obi", 0.0)
-                new_obi = 0.85 * current_obi + np.random.normal(0.0, 0.1)
-                new_obi = np.clip(new_obi, -1.0, 1.0)
-                
-                # OFI 逐笔净流入仿真：具有 0.7 自相关的均值回归时序，并注入 6% 概率的突发极速放量推价(Poisson Impulse)
-                current_ofi = futu_manager.market_state.get("ofi", 0.0)
-                new_ofi = 0.72 * current_ofi + np.random.normal(0.0, 6000.0)
-                if np.random.random() < 0.06:
-                    new_ofi += np.random.choice([-1.0, 1.0]) * np.random.uniform(40000.0, 120000.0)
-                    
-                # VPIN 量毒概率仿真：在 [0.05, 0.95] 波动，当挂单偏离(OBI)极度扭曲或流入暴增时，量毒自适应走高
-                current_vpin = futu_manager.market_state.get("vpin", 0.35)
-                base_vpin = 0.22 + 0.18 * abs(new_obi) + 0.06 * min(1.0, abs(new_ofi) / 100000.0)
-                new_vpin = 0.92 * current_vpin + 0.08 * base_vpin + np.random.normal(0.0, 0.012)
-                new_vpin = np.clip(new_vpin, 0.05, 0.95)
-                
-                # IV Shift 自适应随机漂移
-                current_iv_shift = futu_manager.market_state.get("iv_shift", 1.0)
-                new_iv_shift = 0.96 * current_iv_shift + 0.04 * 1.0 + np.random.normal(0.0, 0.003)
-                new_iv_shift = np.clip(new_iv_shift, 0.7, 1.6)
-                
-                # 同步回写至 futu_manager 的共享内存状态槽
-                futu_manager.market_state["spot_price"] = float(new_spot)
-                futu_manager.market_state["ofi"] = float(new_ofi)
-                futu_manager.market_state["obi"] = float(new_obi)
-                futu_manager.market_state["vpin"] = float(new_vpin)
-                futu_manager.market_state["iv_shift"] = float(new_iv_shift)
-                futu_manager.market_state["timestamp"] = datetime.now()
-                
-                spot_price = new_spot
-                ofi = new_ofi
-                obi = new_obi
-                vpin = new_vpin
-                iv_shift = new_iv_shift
-                
-                # 仿真指标高速异步存入 DuckDB 时序表，用于日内分位数不间断积累
-                try:
-                    timestamp = datetime.now().replace(microsecond=0)
-                    with db_provider.get_lock():
-                        conn = db_provider.get_connection()
-                        conn.execute("""
-                            INSERT INTO micro_metrics_history (timestamp, ticker, ofi, obi, vpin, iv_shift)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            ON CONFLICT (timestamp, ticker) DO UPDATE SET
-                                ofi = excluded.ofi,
-                                obi = excluded.obi,
-                                vpin = excluded.vpin,
-                                iv_shift = excluded.iv_shift
-                        """, (timestamp, "US.QQQ", ofi, obi, vpin, iv_shift))
-                except Exception as dberr:
-                    logger.error(f"[SIMULATOR] DuckDB 仿真写入失败: {dberr}")
-            
-            # 2. 调用 QuantileNormalizer 将实时绝对数值高速换算为相对历史分位数百分比 (0.00 ~ 1.00)
-            ofi_pct = quantile_normalizer.get_percentile("ofi", ofi)
-            obi_pct = quantile_normalizer.get_percentile("obi", obi)
-            vpin_pct = quantile_normalizer.get_percentile("vpin", vpin)
-            
-            # 3. 严格遵循 TypeScript 统一信封格式打包 WSPacket<MicroMetricsPayload>
-            timestamp_str = datetime.now().isoformat()
-            metrics_packet = {
-                "type": "MICRO_METRICS_BROADCAST",
-                "timestamp": timestamp_str,
-                "payload": {
-                    "timestamp": timestamp_str,
-                    "ofi": float(ofi),
-                    "ofiPercentile": float(ofi_pct),
-                    "obi": float(obi),
-                    "obiPercentile": float(obi_pct),
-                    "vpin": float(vpin),
-                    "vpinPercentile": float(vpin_pct),
-                    "ivShift": float(iv_shift),
-                    "cvd": float(futu_manager.market_state.get("cvd", 0.0))
-                }
-            }
-            
-            # 4. 广播分发
-            await ws_manager.broadcast_json(metrics_packet)
 
-            # 5. 多因子交叉信号评估
-            flip_point = futu_manager.market_state.get("gex_flip_point", spot_price)
+            # 拿到所有需要广播的标的列表
+            broadcast_tickers = get_active_tickers()
+
+            for ticker_code in broadcast_tickers:
+                state = futu_manager.get_ticker_state(ticker_code)
+
+                if is_connected:
+                    # 在线模式：读取 Handler 写入的真实指标（按标的独立）
+                    spot_price = state.get("spot_price", 450.25)
+                    ofi = state.get("ofi", 0.0)
+                    obi = state.get("obi", 0.0)
+                    vpin = state.get("vpin", 0.35)
+                    iv_shift = state.get("iv_shift", 1.0)
+                    cvd = state.get("cvd", 0.0)
+                else:
+                    # 离线仿真：仅对 US.QQQ 生成高保真蒙特卡洛数据
+                    if ticker_code != "US.QQQ":
+                        continue
+                    current_spot = state.get("spot_price", 450.25)
+                    new_spot = current_spot * (1.0 + np.random.normal(0.0, 0.0004))
+                    current_obi = state.get("obi", 0.0)
+                    new_obi = 0.85 * current_obi + np.random.normal(0.0, 0.1)
+                    new_obi = np.clip(new_obi, -1.0, 1.0)
+                    current_ofi = state.get("ofi", 0.0)
+                    new_ofi = 0.72 * current_ofi + np.random.normal(0.0, 6000.0)
+                    if np.random.random() < 0.06:
+                        new_ofi += np.random.choice([-1.0, 1.0]) * np.random.uniform(40000.0, 120000.0)
+                    current_vpin = state.get("vpin", 0.35)
+                    base_vpin = 0.22 + 0.18 * abs(new_obi) + 0.06 * min(1.0, abs(new_ofi) / 100000.0)
+                    new_vpin = 0.92 * current_vpin + 0.08 * base_vpin + np.random.normal(0.0, 0.012)
+                    new_vpin = np.clip(new_vpin, 0.05, 0.95)
+                    current_iv_shift = state.get("iv_shift", 1.0)
+                    new_iv_shift = 0.96 * current_iv_shift + 0.04 * 1.0 + np.random.normal(0.0, 0.003)
+                    new_iv_shift = np.clip(new_iv_shift, 0.7, 1.6)
+
+                    state["spot_price"] = float(new_spot)
+                    state["ofi"] = float(new_ofi)
+                    state["obi"] = float(new_obi)
+                    state["vpin"] = float(new_vpin)
+                    state["iv_shift"] = float(new_iv_shift)
+                    state["timestamp"] = datetime.now()
+
+                    spot_price = new_spot
+                    ofi = new_ofi
+                    obi = new_obi
+                    vpin = new_vpin
+                    iv_shift = new_iv_shift
+                    cvd = float(state.get("cvd", 0.0))
+
+                    # 仿真数据入库（带 source='simulated' 标记）
+                    try:
+                        timestamp = datetime.now().replace(microsecond=0)
+                        with db_provider.get_lock():
+                            conn = db_provider.get_connection()
+                            conn.execute("""
+                                INSERT INTO micro_metrics_history (timestamp, ticker, ofi, obi, vpin, iv_shift, source)
+                                VALUES (?, ?, ?, ?, ?, ?, 'simulated')
+                                ON CONFLICT (timestamp, ticker) DO UPDATE SET
+                                    ofi = excluded.ofi, obi = excluded.obi,
+                                    vpin = excluded.vpin, iv_shift = excluded.iv_shift
+                            """, (timestamp, ticker_code, ofi, obi, vpin, iv_shift))
+                    except Exception as dberr:
+                        logger.error(f"[SIMULATOR] DuckDB 仿真写入失败: {dberr}")
+
+                # 分位数归一化
+                ofi_pct = quantile_normalizer.get_percentile("ofi", ofi)
+                obi_pct = quantile_normalizer.get_percentile("obi", obi)
+                vpin_pct = quantile_normalizer.get_percentile("vpin", vpin)
+
+                # 在线模式下持久化 iv_shift
+                if is_connected:
+                    try:
+                        ts_now = datetime.now().replace(microsecond=0)
+                        with db_provider.get_lock():
+                            conn = db_provider.get_connection()
+                            conn.execute("""
+                                INSERT INTO micro_metrics_history (timestamp, ticker, iv_shift, source)
+                                VALUES (?, ?, ?, 'live')
+                                ON CONFLICT (timestamp, ticker) DO UPDATE SET
+                                    iv_shift = excluded.iv_shift
+                            """, (ts_now, ticker_code, iv_shift))
+                    except Exception:
+                        pass
+
+                # 广播此标的的微结构指标
+                timestamp_str = datetime.now().isoformat()
+                metrics_packet = {
+                    "type": "MICRO_METRICS_BROADCAST",
+                    "timestamp": timestamp_str,
+                    "payload": {
+                        "ticker": ticker_code,
+                        "timestamp": timestamp_str,
+                        "spotPrice": float(spot_price),
+                        "ofi": float(ofi),
+                        "ofiPercentile": float(ofi_pct),
+                        "obi": float(obi),
+                        "obiPercentile": float(obi_pct),
+                        "vpin": float(vpin),
+                        "vpinPercentile": float(vpin_pct),
+                        "ivShift": float(iv_shift),
+                        "cvd": float(cvd),
+                    }
+                }
+                await ws_manager.broadcast_json(metrics_packet)
+
+            # ── 信号/策略评估（仅针对 US.QQQ 进行，交叉信号框架目前仅支持单标的） ──
+            spot_price = futu_manager.qqq_state.get("spot_price", 450.25)
+            ofi = futu_manager.qqq_state.get("ofi", 0.0)
+            obi = futu_manager.qqq_state.get("obi", 0.0)
+            vpin = futu_manager.qqq_state.get("vpin", 0.35)
+
+            timestamp_str = datetime.now().isoformat()
             signals = signal_engine.evaluate(
                 spot_price=spot_price,
                 flip_point=flip_point,
@@ -701,10 +758,29 @@ async def metrics_calculation_loop():
                     }
                 })
 
+                # 信号触发持久化到 DuckDB（供回测验证信号准确率）
+                try:
+                    ts_signal = datetime.now().replace(microsecond=0)
+                    with db_provider.get_lock():
+                        conn = db_provider.get_connection()
+                        for sig in signals:
+                            sig_name = sig.get("name", sig.get("type", "unknown"))
+                            sig_level = sig.get("level", "INFO")
+                            sig_details = json.dumps(sig, default=str)
+                            conn.execute("""
+                                INSERT INTO signal_history (timestamp, ticker, signal_name, signal_level,
+                                    spot_price, flip_point, ofi, obi, vpin, details)
+                                VALUES (?, 'US.QQQ', ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT (timestamp, ticker, signal_name) DO NOTHING
+                            """, (ts_signal, sig_name, sig_level,
+                                  spot_price, flip_point, ofi, obi, vpin, sig_details))
+                except Exception:
+                    pass  # 信号历史写入失败不阻塞主循环
+
             # 6. 特征矩阵提取 + 策略规则引擎评估
             if feature_matrix_engine and strategy_engine:
                 try:
-                    cvd_val = float(futu_manager.market_state.get("cvd", 0.0))
+                    cvd_val = float(futu_manager.qqq_state.get("cvd", 0.0))
                     gex_list = []
                     if option_chain_df is not None and not option_chain_df.empty:
                         for _, row in option_chain_df.iterrows():
@@ -728,6 +804,25 @@ async def metrics_calculation_loop():
                             "timestamp": timestamp_str,
                             "payload": {"matrix": matrix, "recommendations": recs}
                         })
+
+                        # 策略推荐持久化到 DuckDB（供回测验证策略绩效）
+                        try:
+                            ts_strat = datetime.now().replace(microsecond=0)
+                            with db_provider.get_lock():
+                                conn = db_provider.get_connection()
+                                for rec in recs:
+                                    rec_name = rec.get("name", rec.get("action", "unknown"))
+                                    rec_action = rec.get("action", "HOLD")
+                                    rec_conf = float(rec.get("confidence", 0.5))
+                                    rec_detail = json.dumps(rec, default=str)
+                                    conn.execute("""
+                                        INSERT INTO strategy_history (timestamp, ticker, strategy_name,
+                                            action, confidence, spot_price, details)
+                                        VALUES (?, 'US.QQQ', ?, ?, ?, ?, ?)
+                                        ON CONFLICT (timestamp, ticker, strategy_name) DO NOTHING
+                                    """, (ts_strat, rec_name, rec_action, rec_conf, spot_price, rec_detail))
+                        except Exception:
+                            pass  # 策略历史写入失败不阻塞主循环
                 except Exception as fe:
                     logger.error(f"[METRICS_LOOP] [ERROR] 特征/策略评估失败: {fe}")
 
@@ -739,11 +834,199 @@ async def metrics_calculation_loop():
         await asyncio.sleep(sleep_sec)
 
 
+def build_synthetic_option_chain(ticker_code: str, spot_price: float) -> pd.DataFrame:
+    """为任意美股标的生成合成 0DTE 期权链 DataFrame，用于离线 GEX 计算"""
+    ticker_symbol = ticker_code.split('.')[-1] if '.' in ticker_code else ticker_code
+    date_str = datetime.now().strftime('%y%m%d')
+
+    strike_min = round(spot_price * 0.90, -1)
+    strike_max = round(spot_price * 1.10, -1) + 1
+    strikes_arr = np.arange(strike_min, strike_max, 1.0)
+
+    rows = []
+    for strike in strikes_arr:
+        strike_int = int(strike * 1000)
+        for opt_type_char in ['C', 'P']:
+            option_code = f"US.{ticker_symbol}{date_str}{opt_type_char}{strike_int}"
+            rows.append({'option': option_code, 'strike': strike, 'type': 'CALL' if opt_type_char == 'C' else 'PUT'})
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+
+    s = df['strike'].values
+    df['open_interest'] = (100 + 25000 * np.exp(-0.5 * ((s - spot_price) / 25.0) ** 2)).astype(int)
+    iv_smirk = 0.18 + 0.002 * (spot_price - s) + 0.00008 * (s - spot_price) ** 2
+    df['iv'] = np.clip(iv_smirk, 0.08, 0.75)
+    df['T'] = 1.0 / (252.0 * 6.5)
+    return df
+
+
+def get_active_tickers() -> list:
+    """获取当前活跃订阅的标的列表（至少有 QUOTE 订阅的标的）"""
+    from futu import SubType
+    tickers = []
+    for code, sub_types in futu_manager.active_subscriptions.items():
+        if SubType.QUOTE in sub_types:
+            tickers.append(code)
+    if not tickers:
+        tickers.append("US.QQQ")
+    return tickers
+
+
+async def compute_and_broadcast_gex_for_ticker(ticker_code: str, gex_model: GexModel):
+    """为单个标的计算并广播 GEX 剖面"""
+    state = futu_manager.get_ticker_state(ticker_code)
+    spot_price = state.get("spot_price", 450.25)
+    iv_shift = state.get("iv_shift", 1.0)
+
+    profile_items = []
+    flip_point = spot_price
+
+    # QQQ 优先使用 live API
+    if ticker_code == "US.QQQ":
+        gex_data = await fetch_live_gex_data_cached()
+        if gex_data is not None:
+            spot_price_official = float(gex_data.get("spot_price", spot_price))
+            spot_price = spot_price_official
+            state["spot_price"] = spot_price
+
+            data_date = gex_data.get("data_date")
+            profiles = gex_data.get("dynamic_gex_profiles", {})
+            profile_today = profiles.get(data_date)
+            if profile_today is None and profiles:
+                profile_today = list(profiles.values())[0]
+
+            if profile_today is not None:
+                strikes = profile_today.get("strikes", [])
+                call_gex = profile_today.get("call_gex_per_strike", [])
+                put_gex = profile_today.get("put_gex_per_strike", [])
+                total_gex = profile_today.get("gex_per_strike", [])
+                flip_point = float(profile_today.get("gamma_flip_level",
+                                       profile_today.get("flip_level", spot_price)))
+
+                for i in range(len(strikes)):
+                    cg = float(call_gex[i]) / 1_000_000 if i < len(call_gex) else 0.0
+                    pg = float(put_gex[i]) / 1_000_000 if i < len(put_gex) else 0.0
+                    tg = float(total_gex[i]) / 1_000_000 if i < len(total_gex) else 0.0
+                    profile_items.append({
+                        "strike": float(strikes[i]), "callGex": cg, "putGex": pg,
+                        "totalGex": tg, "oi": 0, "iv": 0
+                    })
+
+                state["gex_flip_point"] = float(flip_point)
+
+                # 在线模式：广播 + 持久化 GEX 快照到 DuckDB（供回测使用）
+                packet = {
+                    "type": "GEX_PROFILE_BROADCAST",
+                    "timestamp": datetime.now().isoformat(),
+                    "payload": {"ticker": ticker_code, "spotPrice": spot_price, "profile": profile_items}
+                }
+                await ws_manager.broadcast_json(packet)
+
+                # 持久化在线 GEX 数据到 DuckDB（在线模式也必须落库，否则回测无数据）
+                if profile_items:
+                    try:
+                        db_now = datetime.now()
+                        with db_provider.get_lock():
+                            conn = db_provider.get_connection()
+                            for item in profile_items:
+                                conn.execute("""
+                                    INSERT INTO gex_profiles (timestamp, ticker, strike, call_gex, put_gex, total_gex)
+                                    VALUES (?, ?, ?, ?, ?, ?)
+                                    ON CONFLICT (timestamp, ticker, strike) DO UPDATE SET
+                                        call_gex = excluded.call_gex,
+                                        put_gex = excluded.put_gex,
+                                        total_gex = excluded.total_gex
+                                """, (db_now, ticker_code, item["strike"], item["callGex"], item["putGex"], item["totalGex"]))
+                    except Exception as dberr:
+                        logger.error(f"[GEX_LOOP] [{ticker_code}] Live GEX DuckDB 写盘失败: {dberr}")
+
+                return
+
+    # ── 离线模式：合成期权链 + GexModel 计算 ──
+    option_df = build_synthetic_option_chain(ticker_code, spot_price)
+    if option_df.empty:
+        return
+
+    # 使用 GexModel 计算 GEX 剖面
+    profile_df = gex_model.calculate_gex_profile(
+        option_chain_df=option_df,
+        spot_price=spot_price,
+        r=0.048, q=0.005,
+        iv_shift_factor=float(iv_shift)
+    )
+
+    if profile_df.empty:
+        return
+
+    # 分组汇总 per strike
+    grouped = profile_df.groupby("strike").agg(
+        callGex=("call_gex_m", "sum"),
+        putGex=("put_gex_m", "sum"),
+        totalGex=("total_gex_m", "sum"),
+        oi=("oi", "sum"),
+        iv=("iv", "mean")
+    ).reset_index()
+
+    for _, row in grouped.iterrows():
+        profile_items.append({
+            "strike": float(row["strike"]),
+            "callGex": float(row["callGex"]),
+            "putGex": float(row["putGex"]),
+            "totalGex": float(row["totalGex"]),
+            "oi": int(row["oi"]),
+            "iv": float(row["iv"])
+        })
+
+    # 寻找 Gamma Flip 零点
+    flip_point = spot_price
+    if len(profile_items) >= 2:
+        sorted_items = sorted(profile_items, key=lambda x: x["strike"])
+        for i in range(len(sorted_items) - 1):
+            if sorted_items[i]["totalGex"] * sorted_items[i + 1]["totalGex"] < 0:
+                a, b = sorted_items[i], sorted_items[i + 1]
+                flip_point = a["strike"] - a["totalGex"] * ((b["strike"] - a["strike"]) / (b["totalGex"] - a["totalGex"] + 1e-9))
+                break
+
+    state["gex_flip_point"] = float(flip_point)
+
+    # 广播 GEX 剖面
+    packet = {
+        "type": "GEX_PROFILE_BROADCAST",
+        "timestamp": datetime.now().isoformat(),
+        "payload": {
+            "ticker": ticker_code,
+            "spotPrice": spot_price,
+            "profile": profile_items
+        }
+    }
+    await ws_manager.broadcast_json(packet)
+
+    # 持久化 GEX 快照到 DuckDB（供回测使用）
+    if profile_items:
+        try:
+            db_now = datetime.now()
+            with db_provider.get_lock():
+                conn = db_provider.get_connection()
+                for item in profile_items:
+                    conn.execute("""
+                        INSERT INTO gex_profiles (timestamp, ticker, strike, call_gex, put_gex, total_gex)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (timestamp, ticker, strike) DO UPDATE SET
+                            call_gex = excluded.call_gex,
+                            put_gex = excluded.put_gex,
+                            total_gex = excluded.total_gex
+                    """, (db_now, ticker_code, item["strike"], item["callGex"], item["putGex"], item["totalGex"]))
+        except Exception as dberr:
+            logger.error(f"[GEX_LOOP] [{ticker_code}] GEX DuckDB 写盘失败: {dberr}")
+
+
 async def gex_calculation_loop():
     """
-    【双核之二】2000ms 标的期权 Gamma 风险敞口 (GEX) 拟合重构、Gamma 翻转零轴参考线逼近、与打包广播主循环
+    【双核之二】2000ms 多标的期权 Gamma 风险敞口 (GEX) 拟合重构、Gamma 翻转零轴参考线逼近、与打包广播主循环
     """
-    logger.info("[GEX_LOOP] [INFO] 2000ms 期权 Gamma 敞口计算广播协程已进入主循环。")
+    logger.info("[GEX_LOOP] [INFO] 2000ms 多标的 GEX 敞口计算广播协程已进入主循环。")
     gex_model = GexModel()
 
     while True:
@@ -753,256 +1036,21 @@ async def gex_calculation_loop():
                 await asyncio.sleep(_MARKET_SLEEP_SEC)
                 continue
 
-            global option_chain_df
-            if option_chain_df is None or option_chain_df.empty:
-                await asyncio.sleep(2.0)
-                continue
-                
-            spot_price = futu_manager.market_state.get("spot_price", 450.25)
-            iv_shift = futu_manager.market_state.get("iv_shift", 1.0)
-            
-            # 1. 尝试在线获取官方实时 GEX 敞口数据
-            gex_data = await fetch_live_gex_data_cached()
-            
-            if gex_data is not None:
-                # ------------------- 在线模式 (Online Mode) -------------------
-                # 保持全局现货价与官方对齐，特别是当 Futu 离线或正在进行模拟时
-                spot_price_official = float(gex_data.get("spot_price", spot_price))
-                spot_price = spot_price_official
-                futu_manager.market_state["spot_price"] = spot_price
-                
-                data_date = gex_data.get("data_date")
-                profiles = gex_data.get("dynamic_gex_profiles", {})
-                
-                profile_today = profiles.get(data_date)
-                if profile_today is None and profiles:
-                    # 如果找不到 data_date 键，就取第一个可用的 profile (退化保护)
-                    profile_today = list(profiles.values())[0]
-                
-                if profile_today is not None:
-                    strikes = profile_today.get("strikes", [])
-                    call_gex = profile_today.get("call_gex_per_strike", [])
-                    put_gex = profile_today.get("put_gex_per_strike", [])
-                    total_gex = profile_today.get("gex_per_strike", [])
-                    
-                    # 翻转零点
-                    flip_point = float(profile_today.get("gamma_flip_level", profile_today.get("flip_level", spot_price)))
-                    
-                    profile_items = []
-                    for i, K_val in enumerate(strikes):
-                        K = float(K_val)
-                        cg = float(call_gex[i])
-                        pg = float(put_gex[i])
-                        tg = float(total_gex[i])
-                        
-                        # 自适应标准微笑 IV 拟合
-                        iv = 0.18 + 0.002 * (spot_price - K) + 0.00008 * (K - spot_price) ** 2
-                        iv = np.clip(iv, 0.08, 0.75)
-                        iv_pct = iv * 100.0
-                        
-                        # 计算 Gamma，用以反推未知的持仓 Open Interest
-                        from backend.math_engines.bs_greeks import bs_greeks
-                        greeks = bs_greeks(
-                            S=spot_price,
-                            K=K,
-                            T=1.0 / (252.0 * 6.5),
-                            r=0.045,
-                            q=0.015,
-                            sigma=iv,
-                            option_type="CALL"
-                        )
-                        gamma = greeks.get('gamma', 0.0)
-                        
-                        # 反推 Open Interest (OI): GEX = OI * Gamma * S^2 * 0.5 * 100
-                        denominator = gamma * (spot_price ** 2) * 0.5 * 100.0
-                        if denominator > 1e-6:
-                            oi = int((abs(cg) + abs(pg)) / denominator)
-                        else:
-                            oi = 100 # 安全备用持仓，避免除 0 归零
-                            
-                        profile_items.append({
-                            "strike": K,
-                            "callGex": cg,
-                            "putGex": pg,
-                            "totalGex": tg,
-                            "oi": oi,
-                            "iv": iv_pct,
-                            "gamma": gamma
-                        })
-                    
-                    # 按 strike 排序
-                    profile_items.sort(key=lambda x: x["strike"])
-                    
-                    timestamp_str = datetime.now().isoformat()
-                    gex_packet = {
-                        "type": "GEX_PROFILE_BROADCAST",
-                        "timestamp": timestamp_str,
-                        "payload": {
-                            "ticker": "US.QQQ",
-                            "spotPrice": float(spot_price),
-                            "profile": profile_items,
-                            "flipPoint": float(flip_point)
-                        }
-                    }
-                    
-                    await ws_manager.broadcast_json(gex_packet)
+            for ticker_code in get_active_tickers():
+                try:
+                    await compute_and_broadcast_gex_for_ticker(ticker_code, gex_model)
+                except Exception as e:
+                    logger.error(f"[GEX_LOOP] [{ticker_code}] 计算失败: {e}")
 
-                    # 缓存 flip_point 供信号引擎使用
-                    futu_manager.market_state["gex_flip_point"] = float(flip_point)
+            await asyncio.sleep(2.0)
 
-                    # 持久化快照入 DuckDB gex_profiles 数据库
-                    try:
-                        db_now = datetime.now()
-                        with db_provider.get_lock():
-                            conn = db_provider.get_connection()
-                            for item in profile_items:
-                                conn.execute("""
-                                    INSERT INTO gex_profiles (timestamp, ticker, strike, call_gex, put_gex, total_gex)
-                                    VALUES (?, ?, ?, ?, ?, ?)
-                                    ON CONFLICT (timestamp, ticker, strike) DO UPDATE SET 
-                                        call_gex = excluded.call_gex,
-                                        put_gex = excluded.put_gex,
-                                        total_gex = excluded.total_gex
-                                """, (db_now, "US.QQQ", item["strike"], item["callGex"], item["putGex"], item["totalGex"]))
-                    except Exception as dberr:
-                        logger.error(f"[GEX_LOOP] [ERROR] DuckDB 物理写盘崩溃: {dberr}")
-                    
-                    await asyncio.sleep(2.0)
-                    continue
-            
-            # ------------------- 离线备用模式 (Offline Fallback Mode) -------------------
-            # 1. 物理裁剪: 仅保留 spot_price 周边 +/- 10% 的 Strikes，防高频重算全美股 1500+ 期权拖垮 I/O 和 CPU
-            parsed_strikes = []
-            for code in option_chain_df['option']:
-                parsed = GexModel.parse_strike_and_type(code)
-                parsed_strikes.append(parsed[0] if parsed else np.nan)
-                
-            temp_df = option_chain_df.copy()
-            temp_df['strike_temp'] = parsed_strikes
-            lower_bound = spot_price * 0.90
-            upper_bound = spot_price * 1.10
-            
-            trimmed_df = temp_df[
-                (temp_df['strike_temp'] >= lower_bound) & 
-                (temp_df['strike_temp'] <= upper_bound)
-            ].drop(columns=['strike_temp']).reset_index(drop=True)
-            
-            if trimmed_df.empty:
-                logger.warning(f"[GEX_LOOP] [WARN] Trimmed option chain is empty for spot_price={spot_price:.2f}.")
-                await asyncio.sleep(2.0)
-                continue
-                
-            # === [离线校准] 动态将持仓分布和隐波中心锚定到最新现货价 ===
-            # 解析行权价
-            strikes_local = []
-            for code in trimmed_df['option']:
-                parsed = GexModel.parse_strike_and_type(code)
-                strikes_local.append(parsed[0] if parsed else spot_price)
-            strikes_local = np.array(strikes_local, dtype=float)
-
-            # 重新生成写实的钟形持仓分布 (以实时现价 spot_price 为中心)
-            oi_bell = 100 + 25000 * np.exp(-0.5 * ((strikes_local - spot_price) / 25.0) ** 2)
-            
-            # 使用确定性的哈希噪点取代纯随机，彻底杜绝前端无故高频上下颤抖 (Anti-Jitter)
-            deterministic_noise = []
-            for code in trimmed_df['option']:
-                # 利用合约代码的 hash 计算稳定的 [0.7, 1.3] 之间的系数
-                h_val = abs(hash(code)) % 1000 / 1000.0
-                deterministic_noise.append(0.7 + 0.6 * h_val)
-            deterministic_noise = np.array(deterministic_noise, dtype=float)
-            trimmed_df['open_interest'] = (oi_bell * deterministic_noise).astype(int)
-
-            # 重新生成写实的微笑隐波 (以实时现价 spot_price 为中心)
-            iv_smirk = 0.18 + 0.002 * (spot_price - strikes_local) + 0.00008 * (strikes_local - spot_price) ** 2
-            iv_smirk = np.clip(iv_smirk, 0.08, 0.75)
-            trimmed_df['iv'] = iv_smirk
-
-            # 2. 调用 B-S Greeks 模型累加全链 Gamma 敞口剖面
-            profile_df = gex_model.calculate_gex_profile(
-                option_chain_df=trimmed_df,
-                spot_price=spot_price,
-                r=0.045, # 美联储基准无风险利率
-                q=0.015, # QQQ 指数年化红利回报率
-                iv_shift_factor=iv_shift
-            )
-            
-            # 3. 极速二分定位，搜索做市商对冲盘 Gamma 天平翻转零点 (Gamma Flip Line)
-            flip_point = gex_model.find_gamma_flip_point(
-                option_chain_df=trimmed_df,
-                spot_price=spot_price,
-                r=0.045,
-                q=0.015,
-                iv_shift_factor=iv_shift
-            )
-            
-            # 4. 合并 open_interest 原始规模及 IV 均值，供前端多维度图表渲染
-            # 解析 trimmed_df 行权价以实现分组聚合
-            t_parsed = [GexModel.parse_strike_and_type(c) for c in trimmed_df['option']]
-            trimmed_df_copy = trimmed_df.copy()
-            trimmed_df_copy['strike'] = [p[0] if p else np.nan for p in t_parsed]
-            trimmed_df_copy = trimmed_df_copy.dropna(subset=['strike'])
-            
-            metrics_by_strike = trimmed_df_copy.groupby('strike').agg({
-                'open_interest': 'sum',
-                'iv': 'mean'
-            }).reset_index()
-            
-            merged_df = pd.merge(profile_df, metrics_by_strike, on='strike', how='left')
-            
-            # 5. 组装格式，符合 TypeScript 前端 WSPacket<GexProfilePayload> 规范
-            profile_items = []
-            for _, row in merged_df.iterrows():
-                # 前端期望隐波为 % 格式（如 21.32 而非 0.2132）
-                iv_pct = float(row['iv']) * 100.0 if not pd.isna(row['iv']) else 0.0
-                profile_items.append({
-                    "strike": float(row['strike']),
-                    "callGex": float(row['call_gex']),
-                    "putGex": float(row['put_gex']),
-                    "totalGex": float(row['total_gex']),
-                    "oi": int(row['open_interest']) if not pd.isna(row['open_interest']) else 0,
-                    "iv": iv_pct,
-                    "gamma": float(row['raw_gamma'])
-                })
-                
-            timestamp_str = datetime.now().isoformat()
-            gex_packet = {
-                "type": "GEX_PROFILE_BROADCAST",
-                "timestamp": timestamp_str,
-                "payload": {
-                    "ticker": "US.QQQ",
-                    "spotPrice": float(spot_price),
-                    "profile": profile_items,
-                    "flipPoint": float(flip_point)
-                }
-            }
-            
-            # 6. 并发广播
-            await ws_manager.broadcast_json(gex_packet)
-
-            # 缓存 flip_point 供信号引擎使用
-            futu_manager.market_state["gex_flip_point"] = float(flip_point)
-
-            # 7. 写入 DuckDB gex_profiles 数据库，持久化快照用作日内做市商风险大盘研究
-            try:
-                db_now = datetime.now()
-                with db_provider.get_lock():
-                    conn = db_provider.get_connection()
-                    for item in profile_items:
-                        conn.execute("""
-                            INSERT INTO gex_profiles (timestamp, ticker, strike, call_gex, put_gex, total_gex)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            ON CONFLICT (timestamp, ticker, strike) DO UPDATE SET 
-                                call_gex = excluded.call_gex,
-                                put_gex = excluded.put_gex,
-                                total_gex = excluded.total_gex
-                        """, (db_now, "US.QQQ", item["strike"], item["callGex"], item["putGex"], item["totalGex"]))
-            except Exception as dberr:
-                logger.error(f"[GEX_LOOP] [ERROR] DuckDB 物理写盘崩溃: {dberr}")
-                
+        except asyncio.CancelledError:
+            logger.info("[GEX_LOOP] [INFO] 服务开关指令: GEX 剖面计算已停止。")
+            raise
         except Exception as e:
             logger.error(f"[GEX_LOOP] [ERROR] GEX 敞口重绘与计算大盘故障: {e}")
-            
-        await asyncio.sleep(2.0)  # 2.0s 刷新一次即可
+            await asyncio.sleep(2.0)
+
 
 
 # =====================================================================
@@ -1039,8 +1087,8 @@ async def run_wechat_test_stepper():
         await asyncio.sleep(1.0)
         
         # Step 1: Query database
-        spot = futu_manager.market_state.get("spot_price", 450.25)
-        vpin = futu_manager.market_state.get("vpin", 0.35)
+        spot = futu_manager.qqq_state.get("spot_price", 450.25)
+        vpin = futu_manager.qqq_state.get("vpin", 0.35)
         await send_step(1, 3, "正在从内存希腊字母缓存中聚合 QQQ Greeks 数据点... 🟡", "RUNNING", 
                         f"Target Index: US.QQQ, Spot Price: ${spot:.2f}, VPIN Vol Toxicity: {vpin:.4f}")
         await asyncio.sleep(1.5)
@@ -1101,8 +1149,85 @@ async def run_llm_review_stepper(review_date: Optional[str] = None):
         broadcast_system_log(log_lvl, "LLM", f"[{task_name}] Step {step}/{total}: {msg}", sub_log)
 
     # ---- step 0/5: 加载 & 配对 ----
-    await send_step(0, 5, "正在从数据库加载当日成交记录并执行 FIFO 配对... 🟢", "PENDING")
+    # 策略：先尝试从富途回填历史成交（解决后端未运行时错过成交推送的问题），再查本地库
+    await send_step(0, 5, f"正在为 {review_date} 准备成交数据...", "PENDING")
 
+    # ── 0a. 富途历史成交主动回填 ──
+    futu_backfilled = 0
+
+    if futu_manager.state == FutuState.CONNECTED:
+        await send_step(0, 5,
+            f"富途已连接，正在从历史成交记录同步 {review_date} 的数据...",
+            "PENDING", "调用 history_deal_list_query（无需解锁账户）")
+
+        futu_ctx = None
+        try:
+            from futu import OpenSecTradeContext, TrdEnv, TrdMarket, SecurityFirm
+            from backend.config import settings as cfg
+
+            futu_ctx = await asyncio.to_thread(
+                OpenSecTradeContext,
+                host=cfg.FUTU_HOST,
+                port=cfg.FUTU_PORT,
+                security_firm=SecurityFirm.FUTUSECURITIES,
+                filter_trdmarket=TrdMarket.NONE,
+            )
+            ret, data = await asyncio.to_thread(
+                futu_ctx.history_deal_list_query,
+                code='',
+                start=review_date,
+                end=review_date,
+                trd_env=TrdEnv.REAL,
+                acc_id=int(cfg.FUTU_ACC_ID) if cfg.FUTU_ACC_ID else 0,
+            )
+            if ret == 0 and data is not None and not data.empty:
+                with db_provider.get_lock():
+                    conn = db_provider.get_connection()
+                    for _, row in data.iterrows():
+                        try:
+                            deal_id = str(row.get('deal_id', ''))
+                            deal_time = str(row.get('create_time', ''))
+                            deal_code = str(row.get('code', 'US.QQQ'))
+                            qty_val = int(row.get('qty', 0))
+                            price_val = float(row.get('price', 0))
+                            trd_side_str = str(row.get('trd_side', 'BUY')).upper()
+                            direction = 'BUY' if 'BUY' in trd_side_str else 'SELL'
+                            conn.execute("""
+                                INSERT OR IGNORE INTO deal_history
+                                    (deal_id, time, code, direction, qty, price, acc_id)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """, (deal_id, deal_time, deal_code,
+                                  direction, qty_val, price_val, 'futu_hist'))
+                            futu_backfilled += 1
+                        except Exception:
+                            continue
+                await send_step(0, 5,
+                    f"从富途同步了 {futu_backfilled} 笔历史成交（含新增与已存在记录）",
+                    "PENDING")
+            else:
+                await send_step(0, 5,
+                    f"富途未返回 {review_date} 的历史成交（ret={ret}）。"
+                    f"可能原因：该日期无交易、或富途历史数据已过期。",
+                    "PENDING")
+        except Exception as fetch_err:
+            logger.error(f"[LLM_STEP] 从富途拉取历史成交失败: {fetch_err}")
+            await send_step(0, 5,
+                f"从富途拉取 {review_date} 历史成交时出错: {str(fetch_err)[:100]}",
+                "PENDING")
+        finally:
+            if futu_ctx:
+                try:
+                    await asyncio.to_thread(futu_ctx.close)
+                except Exception:
+                    pass
+    else:
+        # Futu 未连接 — 给出明确指引
+        await send_step(0, 5,
+            "富途 OpenD 未连接或交易通道未就绪，将仅使用本地缓存的成交记录。"
+            "如需拉取历史成交，请先启动富途 OpenD（无需解锁交易账户）。",
+            "PENDING")
+
+    # ── 0b. 从本地库查询 ──
     deals_raw = []
     try:
         with db_provider.get_lock():
@@ -1118,9 +1243,28 @@ async def run_llm_review_stepper(review_date: Optional[str] = None):
         await send_step(5, 5, f"数据库查询失败: {dberr}", "FAILED")
         return
 
+    # ── 0c. 结果判定 ──
     if not deals_raw:
-        await send_step(0, 5, f"{review_date} 无成交记录。请确认日期是否正确（需美东时间）。", "PENDING")
-        await send_step(5, 5, "复盘终止：无成交数据", "FAILED")
+        # 给出分级错误提示，帮助用户排查
+        futu_available = futu_manager.state == FutuState.CONNECTED
+        if not futu_available:
+            hint = (
+                "当前富途 OpenD 未连接或交易通道未就绪，无法拉取历史成交。\n"
+                "请检查：\n"
+                "  (1) 富途 OpenD 是否在运行？\n"
+                "  (2) 启动后重新点击 AI 复盘按钮重试。\n"
+                "（此操作无需解锁交易账户，仅需 OpenD 在线即可）\n"
+                "本地 deal_history 中亦无该日期记录（后端可能在当日未运行）。"
+            )
+        else:
+            hint = (
+                f"富途已连接但 {review_date} 无成交记录。\n"
+                "可能原因：\n"
+                "  (1) 当日确实没有任何成交（请确认富途 App 交易记录）\n"
+                "  (2) 富途历史成交 API 数据窗口已过期（通常保留约 30 天）"
+            )
+        await send_step(0, 5, hint, "PENDING")
+        await send_step(5, 5, f"复盘终止：{review_date} 无成交数据", "FAILED")
         return
 
     result = pair_trades(deals_raw)
@@ -1132,8 +1276,12 @@ async def run_llm_review_stepper(review_date: Optional[str] = None):
         await send_step(5, 5, "复盘终止：无有效配对", "FAILED")
         return
 
-    await send_step(0, 5, f"加载完成：{len(pairs)} 组完整回合 + {len(unmatched)} 笔未平仓。开始拉取行情上下文... 🟢",
-                    "RUNNING", f"复盘日期={review_date}, 交易标的数={len(set(p['code'] for p in pairs))}")
+    await send_step(0, 5,
+        f"加载完成：{len(pairs)} 组完整回合 + {len(unmatched)} 笔未平仓"
+        f"{'（从富途回填 ' + str(futu_backfilled) + ' 笔）' if futu_backfilled > 0 else ''}。"
+        f"开始拉取行情上下文... 🟢",
+        "RUNNING",
+        f"复盘日期={review_date}, 交易标的数={len(set(p['code'] for p in pairs))}")
 
     # ---- step 1/5: 拉取行情上下文 ----
     await send_step(1, 5, f"正在为 {total_rounds} 组交易拉取 K 线与微观指标... 🟡")
@@ -1245,7 +1393,7 @@ async def run_llm_review_stepper(review_date: Optional[str] = None):
         ) if is_closed else "- 状态: ⚠️ 持仓中（未平仓）"
 
         # 获取 GEX 环境上下文
-        flip_pt = futu_manager.market_state.get("gex_flip_point", 0.0)
+        flip_pt = futu_manager.qqq_state.get("gex_flip_point", 0.0)
         gex_regime = "正Gamma(减震)" if pair["open_price"] > 0 and flip_pt > 0 and pair.get("open_price", 0) > 0 else "负Gamma(助推)"
 
         flash_prompt = (
@@ -1286,7 +1434,7 @@ async def run_llm_review_stepper(review_date: Optional[str] = None):
             task_type=TaskType.POST_TRADE_REVIEW,
             urgency=UrgencyLevel.NORMAL,
             data_payload={
-                "spot_price": futu_manager.market_state.get("spot_price", 450.0),
+                "spot_price": futu_manager.qqq_state.get("spot_price", 450.0),
                 "ofi_percentile": 0.5, "obi_percentile": 0.5, "vpin_percentile": 0.5
             },
             system_prompt_appendix=flash_prompt
@@ -1319,7 +1467,7 @@ async def run_llm_review_stepper(review_date: Optional[str] = None):
     loss_count = sum(1 for p in trade_data if p["pair"]["pnl"] is not None and p["pair"]["pnl"] < 0)
 
     # 获取 GEX 关键位
-    flip_pt = futu_manager.market_state.get("gex_flip_point", 0.0)
+    flip_pt = futu_manager.qqq_state.get("gex_flip_point", 0.0)
     gex_regime = "正Gamma(减震)" if flip_pt > 0 and pair.get("open_price", 0) > flip_pt else "负Gamma(助推)"
 
     pro_prompt = (
@@ -1361,7 +1509,7 @@ async def run_llm_review_stepper(review_date: Optional[str] = None):
                 task_type=TaskType.POST_TRADE_REVIEW,
                 urgency=UrgencyLevel.CRITICAL,  # 强制 Pro
                 data_payload={
-                    "spot_price": futu_manager.market_state.get("spot_price", 450.0),
+                    "spot_price": futu_manager.qqq_state.get("spot_price", 450.0),
                     "ofi_percentile": 0.99, "obi_percentile": 0.99, "vpin_percentile": 0.99
                 },
                 system_prompt_appendix=pro_prompt
@@ -1490,8 +1638,8 @@ async def websocket_endpoint_handler(websocket: WebSocket):
                     continue
 
                 from futu import SubType
-                # 新标的仅订阅 QUOTE（报价）和 ORDER_BOOK（摆盘），TICKER/VPIN 仅 QQQ 专属
-                sub_types = [SubType.QUOTE, SubType.ORDER_BOOK]
+                # 所有标的均订阅 QUOTE + ORDER_BOOK + TICKER，TICKER 用于 VPIN/CVD 计算
+                sub_types = [SubType.QUOTE, SubType.ORDER_BOOK, SubType.TICKER]
 
                 if ticker_action == "add":
                     if futu_manager.state == FutuState.CONNECTED and futu_manager.quote_ctx:
@@ -1501,18 +1649,32 @@ async def websocket_endpoint_handler(websocket: WebSocket):
                                 all_ok = False
                         if all_ok:
                             logger.info(f"[WS_ACTION] [INFO] 成功订阅新标的: {ticker_code}")
-                            broadcast_system_log("INFO", "FUTU", f"新增订阅: {ticker_code} (QUOTE + ORDER_BOOK)")
+                            broadcast_system_log("INFO", "FUTU", f"新增订阅: {ticker_code} (QUOTE + ORDER_BOOK + TICKER)")
                         else:
                             broadcast_system_log("WARN", "FUTU", f"订阅 {ticker_code} 部分失败（可能配额不足或 60s cooldown）")
                     else:
-                        broadcast_system_log("WARN", "FUTU", f"无法订阅 {ticker_code}：富途未连接")
+                        # Futu 未连接：加入待处理队列，连接恢复后自动补订阅
+                        futu_manager.pending_subscriptions.add(ticker_code)
+                        broadcast_system_log("INFO", "FUTU", f"已登记标的 {ticker_code}（待富途连接后自动订阅）")
 
                 elif ticker_action == "remove":
-                    if futu_manager.state == FutuState.CONNECTED and futu_manager.quote_ctx:
-                        for st in sub_types:
-                            await futu_manager.unsubscribe_with_cooldown(ticker_code, st)
-                        logger.info(f"[WS_ACTION] [INFO] 退订标的: {ticker_code}")
-                        broadcast_system_log("INFO", "FUTU", f"退订: {ticker_code}")
+                    # 用户主动从监控池删除标的：即时反订阅全部 3 个 SubType 释放额度
+                    all_removed = True
+                    for st in sub_types:
+                        ok = await futu_manager.force_unsubscribe(ticker_code, st)
+                        if not ok:
+                            all_removed = False
+
+                    # 清理该标的的所有内存状态（VPIN 分桶、CVD、OFI 历史等）
+                    futu_manager.force_remove_ticker(ticker_code)
+                    if futu_manager.ticker_handler:
+                        futu_manager.ticker_handler.reset_vpin_state(ticker_code)
+
+                    logger.info(f"[WS_ACTION] [INFO] 已从监控池彻底移除标的: {ticker_code} (即时释放 3 个订阅额度)")
+                    broadcast_system_log(
+                        "INFO", "FUTU",
+                        f"已移除标的: {ticker_code}，即时释放 QUOTE + ORDER_BOOK + TICKER 三个订阅额度。{'✅' if all_removed else '⚠️ 部分频道反订阅失败'}"
+                    )
 
             # 3.7 即时分析强启
             elif action == "TRIGGER_INSTANT_ANALYSIS":

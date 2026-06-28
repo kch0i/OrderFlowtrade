@@ -223,9 +223,9 @@ class TradeDealHandler(TradeDealHandlerBase):
                 with self.db.get_lock():
                     conn = self.db.get_connection()
                     
-                    # 首先将 deal_id 存入成流水去重表，确保强幂等性
+                    # 首先将 deal_id 存入成流水去重表，确保强幂等性（INSERT OR IGNORE 双重防重）
                     conn.execute("""
-                        INSERT INTO deal_history (deal_id, time, code, direction, qty, price, acc_id)
+                        INSERT OR IGNORE INTO deal_history (deal_id, time, code, direction, qty, price, acc_id)
                         VALUES (?, ?, ?, ?, ?, ?, ?)
                     """, (deal_id, deal_time, code, trd_side, qty, price, acc_id))
 
@@ -478,7 +478,36 @@ class TradeOrderHandler(TradeOrderHandlerBase):
                     "data": records
                 })
                 self.logger.info(f"[TRADE_ORDER] Successfully broadcasted {len(records)} order status records.")
+
+                # 订单状态变更持久化到 DuckDB order_history（供审计订单生命周期）
+                try:
+                    with db_provider.get_lock():
+                        conn = db_provider.get_connection()
+                        for _, row in data.iterrows():
+                            oid = str(row.get("order_id", ""))
+                            if not oid or pd.isna(oid):
+                                continue
+                            otime = pd.to_datetime(str(row.get("create_time", datetime.now())))
+                            conn.execute("""
+                                INSERT OR REPLACE INTO order_history
+                                (order_id, time, code, order_status, trd_side, qty, dealt_qty,
+                                 price, dealt_avg_price, acc_id, status_desc)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, (
+                                oid, otime,
+                                str(row.get("code", "")),
+                                str(row.get("order_status", "")),
+                                str(row.get("trd_side", "")),
+                                int(row.get("qty", 0)),
+                                int(row.get("dealt_qty", 0)),
+                                float(row.get("price", 0.0)),
+                                float(row.get("dealt_avg_price", 0.0)),
+                                str(row.get("acc_id", settings.FUTU_ACC_ID)),
+                                str(row.get("status_desc", ""))
+                            ))
+                except Exception as db_err:
+                    self.logger.warning(f"[TRADE_ORDER] order_history write skipped: {db_err}")
         except Exception as ws_err:
             self.logger.warning(f"[TRADE_ORDER] WebSocket broadcast failed: {ws_err}")
-            
+
         return RET_OK, data

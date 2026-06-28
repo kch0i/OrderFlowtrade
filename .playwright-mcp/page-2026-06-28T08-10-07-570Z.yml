@@ -1,0 +1,82 @@
+- generic [ref=e3]:
+  - navigation [ref=e4]:
+    - generic [ref=e5]:
+      - generic [ref=e8]: QQQ GEX TRADE
+      - generic [ref=e9]:
+        - link "实时面板" [ref=e10] [cursor=pointer]:
+          - /url: /
+          - img [ref=e11]
+          - text: 实时面板
+        - link "交易分析" [ref=e13] [cursor=pointer]:
+          - /url: /analytics
+          - img [ref=e14]
+          - text: 交易分析
+        - link "数据管理" [ref=e17] [cursor=pointer]:
+          - /url: /data
+          - img [ref=e18]
+          - text: 数据管理
+    - generic [ref=e22]:
+      - generic [ref=e23]:
+        - generic [ref=e24]: "🔴 Futu: 断开"
+        - generic:
+          - heading "Futu OpenD 连接诊断" [level=4]
+          - generic:
+            - generic:
+              - generic: "长连物理状态:"
+              - generic: DISCONNECTED
+            - generic:
+              - generic: "最后收包时刻:"
+              - generic: N/A
+            - generic:
+              - generic: "故障重连次数:"
+              - generic: "0"
+      - generic [ref=e27]: LAN :5173
+  - generic [ref=e29]:
+    - generic [ref=e30]:
+      - generic [ref=e31]:
+        - img [ref=e32]
+        - heading "交易绩效分析" [level=1] [ref=e34]
+      - generic [ref=e35]:
+        - textbox "标的代码..." [ref=e36]
+        - generic [ref=e37]:
+          - img [ref=e38]
+          - textbox [ref=e40]: 2026-05-29
+        - generic [ref=e41]: →
+        - textbox [ref=e42]: 2026-06-28
+        - button "查询" [ref=e43] [cursor=pointer]
+    - generic [ref=e44]:
+      - generic [ref=e45]:
+        - img [ref=e47]
+        - generic [ref=e49]:
+          - generic [ref=e50]: 累计 P&L
+          - generic [ref=e51]: "-"
+          - generic [ref=e52]: 0 笔交易
+      - generic [ref=e53]:
+        - img [ref=e55]
+        - generic [ref=e58]:
+          - generic [ref=e59]: 胜率
+          - generic [ref=e60]: "-"
+          - generic [ref=e61]: 0W / 0L
+      - generic [ref=e62]:
+        - img [ref=e64]
+        - generic [ref=e68]:
+          - generic [ref=e69]: 盈亏比
+          - generic [ref=e70]: "-"
+          - generic [ref=e71]: 均盈 $- / 均亏 $0
+      - generic [ref=e72]:
+        - img [ref=e74]
+        - generic [ref=e77]:
+          - generic [ref=e78]: 最大回撤
+          - generic [ref=e79]: "-"
+      - generic [ref=e80]:
+        - img [ref=e82]
+        - generic [ref=e84]:
+          - generic [ref=e85]: 夏普比率
+          - generic [ref=e86]: "-"
+    - generic [ref=e87]: 暂无 P&L 数据
+    - generic [ref=e88]:
+      - heading "成交记录" [level=3] [ref=e89]:
+        - img [ref=e90]
+        - text: 成交记录
+      - generic [ref=e91]: 暂无成交记录
+    - generic [ref=e93]: 暂无数据

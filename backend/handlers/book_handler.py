@@ -147,13 +147,55 @@ class BookHandler(OrderBookHandlerBase):
                 # 强制时间戳对齐整秒，与 TickerHandler VPIN 写入合并于同一行
                 ts_aligned = timestamp.replace(microsecond=0) if hasattr(timestamp, 'replace') else timestamp
                 conn.execute("""
-                    INSERT INTO micro_metrics_history (timestamp, ticker, obi, ofi)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO micro_metrics_history (timestamp, ticker, obi, obi_l5, obi_l20, obi_l40, ofi, source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'live')
                     ON CONFLICT (timestamp, ticker) DO UPDATE SET
                         obi = excluded.obi,
+                        obi_l5 = excluded.obi_l5,
+                        obi_l20 = excluded.obi_l20,
+                        obi_l40 = excluded.obi_l40,
                         ofi = excluded.ofi
-                """, (ts_aligned, code, obi_l1, ofi_val))
-                self.logger.info(f"[BOOK] Saved OBI_L1 ({obi_l1:.4f}) & OFI ({ofi_val:.4f}) to micro_metrics_history at {timestamp}.")
+                """, (ts_aligned, code, obi_l1, obi_5, obi_20, obi_40, ofi_val))
+                self.logger.info(f"[BOOK] Saved OBI_L1 ({obi_l1:.4f}), OBI_L5 ({obi_5:.4f}), OBI_L20 ({obi_20:.4f}), OBI_L40 ({obi_40:.4f}) & OFI ({ofi_val:.4f}) to micro_metrics_history at {timestamp}.")
+
+                # 6.1 摆盘快照持久化（供回测复盘使用，仅取 top 5 档以节省空间）
+                try:
+                    bid_slice = bid_list[:5]
+                    ask_slice = ask_list[:5]
+                    b_prices = [float(b[0]) for b in bid_slice] + [0.0] * (5 - len(bid_slice))
+                    b_vols   = [int(b[1]) for b in bid_slice] + [0] * (5 - len(bid_slice))
+                    a_prices = [float(a[0]) for a in ask_slice] + [0.0] * (5 - len(ask_slice))
+                    a_vols   = [int(a[1]) for a in ask_slice] + [0] * (5 - len(ask_slice))
+                    conn.execute("""
+                        INSERT INTO orderbook_snapshots (
+                            timestamp, code,
+                            bid_price_1, bid_vol_1, bid_price_2, bid_vol_2,
+                            bid_price_3, bid_vol_3, bid_price_4, bid_vol_4,
+                            bid_price_5, bid_vol_5,
+                            ask_price_1, ask_vol_1, ask_price_2, ask_vol_2,
+                            ask_price_3, ask_vol_3, ask_price_4, ask_vol_4,
+                            ask_price_5, ask_vol_5
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT (timestamp, code) DO UPDATE SET
+                            bid_price_1=excluded.bid_price_1, bid_vol_1=excluded.bid_vol_1,
+                            bid_price_2=excluded.bid_price_2, bid_vol_2=excluded.bid_vol_2,
+                            bid_price_3=excluded.bid_price_3, bid_vol_3=excluded.bid_vol_3,
+                            bid_price_4=excluded.bid_price_4, bid_vol_4=excluded.bid_vol_4,
+                            bid_price_5=excluded.bid_price_5, bid_vol_5=excluded.bid_vol_5,
+                            ask_price_1=excluded.ask_price_1, ask_vol_1=excluded.ask_vol_1,
+                            ask_price_2=excluded.ask_price_2, ask_vol_2=excluded.ask_vol_2,
+                            ask_price_3=excluded.ask_price_3, ask_vol_3=excluded.ask_vol_3,
+                            ask_price_4=excluded.ask_price_4, ask_vol_4=excluded.ask_vol_4,
+                            ask_price_5=excluded.ask_price_5, ask_vol_5=excluded.ask_vol_5
+                    """, (ts_aligned, code,
+                          b_prices[0], b_vols[0], b_prices[1], b_vols[1],
+                          b_prices[2], b_vols[2], b_prices[3], b_vols[3],
+                          b_prices[4], b_vols[4],
+                          a_prices[0], a_vols[0], a_prices[1], a_vols[1],
+                          a_prices[2], a_vols[2], a_prices[3], a_vols[3],
+                          a_prices[4], a_vols[4]))
+                except Exception:
+                    pass  # 快照写入失败不影响核心指标记录
         except Exception as db_err:
             self.logger.error(
                 f"[BOOK] DuckDB insert failed.\n"
@@ -163,11 +205,12 @@ class BookHandler(OrderBookHandlerBase):
             )
             raise db_err
 
-        # 7. 安全更新共享内存状态，交付主事件循环统筹广播
+        # 7. 安全更新共享内存状态（按标的分桶），交付主事件循环统筹广播
         from backend.futu_manager import futu_manager
-        futu_manager.market_state["obi"] = float(obi_l1)
-        futu_manager.market_state["ofi"] = float(ofi_val)
-        futu_manager.market_state["timestamp"] = timestamp
+        state = futu_manager.get_ticker_state(code)
+        state["obi"] = float(obi_l1)
+        state["ofi"] = float(ofi_val)
+        state["timestamp"] = timestamp
 
         # 8. 广播原始盘口数据到前端（订单流分析核心数据）
         if self.ws:

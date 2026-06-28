@@ -180,8 +180,11 @@ graph TD
 ## 3. 数据存储方案 (Data Storage - DuckDB)
 
 ### 3.1 核心数据库表 Schema 设计
-```sql
+-- 实际生产环境共 11 张表（由 backend/db/connection.py 统一 Bootstrap 管理）
+-- 其中 5 张为核心业务表，6 张为数据积累/回测支撑表
+
 -- 1. QQQ 正股/期权价格与 Greeks 高频时序表 (秒级更新)
+--    volume 字段存储区间增量（非 Futu 原始累计量），由 QuoteHandler 计算
 CREATE TABLE IF NOT EXISTS market_quotes_history (
     timestamp TIMESTAMP,
     code VARCHAR(32),
@@ -196,17 +199,24 @@ CREATE TABLE IF NOT EXISTS market_quotes_history (
     PRIMARY KEY (timestamp, code)
 );
 
--- 2. 微观不平衡度指标历史表 (用于分位数滚动计算)
+-- 2. 微观不平衡度指标历史表 (用于分位数滚动计算，支持多标的)
+--    source 字段区分 'live'(真实行情) / 'simulated'(离线仿真)，QuantileNormalizer 仅取 'live'
 CREATE TABLE IF NOT EXISTS micro_metrics_history (
-    timestamp TIMESTAMP PRIMARY KEY,
+    timestamp TIMESTAMP,
     ticker VARCHAR(16),
     ofi DOUBLE,
     obi DOUBLE,
+    obi_l5 DOUBLE,
+    obi_l20 DOUBLE,
+    obi_l40 DOUBLE,
     vpin DOUBLE,
-    iv_shift DOUBLE
+    cvd DOUBLE DEFAULT 0,
+    iv_shift DOUBLE,
+    source VARCHAR(8) DEFAULT 'live',
+    PRIMARY KEY (timestamp, ticker)
 );
 
--- 3. 期权日内 GEX 曲线快照表 (用于控制台渲染历史轨迹)
+-- 3. 期权日内 GEX 曲线快照表 (在线/离线模式均落库，供回测使用)
 CREATE TABLE IF NOT EXISTS gex_profiles (
     timestamp TIMESTAMP,
     ticker VARCHAR(16),
@@ -220,9 +230,9 @@ CREATE TABLE IF NOT EXISTS gex_profiles (
 -- 4. 实时持仓存量表 (由交易推送和启动强对齐实时维护)
 CREATE TABLE IF NOT EXISTS position_inventory (
     acc_id VARCHAR(32),
-    code VARCHAR(32),              -- 期权或正股代码
-    qty INTEGER,                   -- 持仓股数/张数
-    cost_price DOUBLE,             -- 开仓均价
+    code VARCHAR(32),
+    qty INTEGER,
+    cost_price DOUBLE,
     updated_time TIMESTAMP,
     PRIMARY KEY (acc_id, code)
 );
@@ -231,9 +241,90 @@ CREATE TABLE IF NOT EXISTS position_inventory (
 CREATE TABLE IF NOT EXISTS trade_reviews (
     date DATE PRIMARY KEY,
     acc_id VARCHAR(32),
-    grade VARCHAR(2),              -- A/B/C/D 评分
-    raw_review_md TEXT,            -- Markdown 格式原文
-    psych_biases TEXT              -- 识别出的心理偏差 (JSON 格式)
+    grade VARCHAR(2),
+    raw_review_md TEXT,
+    psych_biases TEXT
+);
+
+-- 6. 逐笔成交历史表 (原始 tick 级别，供回测 VPIN/CVD 重建)
+CREATE TABLE IF NOT EXISTS ticker_history (
+    sequence BIGINT PRIMARY KEY,
+    time TIMESTAMP,
+    code VARCHAR(32),
+    price DOUBLE,
+    volume BIGINT,
+    ticker_direction VARCHAR(16),
+    type VARCHAR(32)
+);
+
+-- 7. 成交流水去重表 (deal_id 强幂等)
+CREATE TABLE IF NOT EXISTS deal_history (
+    deal_id VARCHAR(64) PRIMARY KEY,
+    time TIMESTAMP,
+    code VARCHAR(32),
+    direction VARCHAR(16),
+    qty INTEGER,
+    price DOUBLE,
+    acc_id VARCHAR(32)
+);
+
+-- 8. 订单状态变更历史表 (审计订单生命周期)
+CREATE TABLE IF NOT EXISTS order_history (
+    order_id VARCHAR(64) PRIMARY KEY,
+    time TIMESTAMP,
+    code VARCHAR(32),
+    order_status VARCHAR(16),
+    trd_side VARCHAR(8),
+    qty INTEGER,
+    dealt_qty INTEGER,
+    price DOUBLE,
+    dealt_avg_price DOUBLE,
+    acc_id VARCHAR(32),
+    status_desc VARCHAR(256)
+);
+
+-- 9. 摆盘快照表 (top 5 档周期性采样，供回测 OBI 重建)
+CREATE TABLE IF NOT EXISTS orderbook_snapshots (
+    timestamp TIMESTAMP,
+    code VARCHAR(32),
+    bid_price_1 DOUBLE, bid_vol_1 INTEGER,
+    bid_price_2 DOUBLE, bid_vol_2 INTEGER,
+    bid_price_3 DOUBLE, bid_vol_3 INTEGER,
+    bid_price_4 DOUBLE, bid_vol_4 INTEGER,
+    bid_price_5 DOUBLE, bid_vol_5 INTEGER,
+    ask_price_1 DOUBLE, ask_vol_1 INTEGER,
+    ask_price_2 DOUBLE, ask_vol_2 INTEGER,
+    ask_price_3 DOUBLE, ask_vol_3 INTEGER,
+    ask_price_4 DOUBLE, ask_vol_4 INTEGER,
+    ask_price_5 DOUBLE, ask_vol_5 INTEGER,
+    PRIMARY KEY (timestamp, code)
+);
+
+-- 10. 信号触发历史表 (供回测验证信号准确率)
+CREATE TABLE IF NOT EXISTS signal_history (
+    timestamp TIMESTAMP,
+    ticker VARCHAR(16),
+    signal_name VARCHAR(64),
+    signal_level VARCHAR(16),
+    spot_price DOUBLE,
+    flip_point DOUBLE,
+    ofi DOUBLE,
+    obi DOUBLE,
+    vpin DOUBLE,
+    details TEXT,
+    PRIMARY KEY (timestamp, ticker, signal_name)
+);
+
+-- 11. 策略推荐历史表 (供回测策略绩效)
+CREATE TABLE IF NOT EXISTS strategy_history (
+    timestamp TIMESTAMP,
+    ticker VARCHAR(16),
+    strategy_name VARCHAR(64),
+    action VARCHAR(16),
+    confidence DOUBLE,
+    spot_price DOUBLE,
+    details TEXT,
+    PRIMARY KEY (timestamp, ticker, strategy_name)
 );
 ```
 

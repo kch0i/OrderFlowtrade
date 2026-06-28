@@ -1,0 +1,213 @@
+- generic [ref=e3]:
+  - navigation [ref=e4]:
+    - generic [ref=e5]:
+      - generic [ref=e8]: QQQ GEX TRADE
+      - generic [ref=e9]:
+        - link "实时面板" [ref=e10] [cursor=pointer]:
+          - /url: /
+          - img [ref=e11]
+          - text: 实时面板
+        - link "交易分析" [ref=e13] [cursor=pointer]:
+          - /url: /analytics
+          - img [ref=e14]
+          - text: 交易分析
+        - link "历史图表" [ref=e17] [cursor=pointer]:
+          - /url: /charts
+          - img [ref=e18]
+          - text: 历史图表
+        - link "数据管理" [ref=e22] [cursor=pointer]:
+          - /url: /data
+          - img [ref=e23]
+          - text: 数据管理
+        - link "期权异动" [ref=e27] [cursor=pointer]:
+          - /url: /options-flow
+          - img [ref=e28]
+          - text: 期权异动
+        - link "回测验证" [ref=e30] [cursor=pointer]:
+          - /url: /backtest
+          - img [ref=e31]
+          - text: 回测验证
+        - link "AI复盘" [ref=e33] [cursor=pointer]:
+          - /url: /reviews
+          - img [ref=e34]
+          - text: AI复盘
+    - generic [ref=e37]:
+      - generic [ref=e38]:
+        - generic [ref=e39]: "🔴 Futu: 断开"
+        - generic:
+          - heading "Futu OpenD 连接诊断" [level=4]
+          - generic:
+            - generic:
+              - generic: "长连物理状态:"
+              - generic: DISCONNECTED
+            - generic:
+              - generic: "最后收包时刻:"
+              - generic: N/A
+            - generic:
+              - generic: "故障重连次数:"
+              - generic: "0"
+      - generic [ref=e42]: LAN :5173
+  - generic [ref=e44]:
+    - banner [ref=e45]:
+      - generic [ref=e47]: 🌙 美东闭市 (Market Closed)
+      - generic [ref=e49]:
+        - generic [ref=e50]:
+          - button "QQQ" [ref=e51] [cursor=pointer]
+          - button "+" [ref=e52] [cursor=pointer]
+        - generic [ref=e53]:
+          - text: SPOT
+          - generic [ref=e54]: $0.00
+        - button "打开系统参数调优面板" [ref=e55] [cursor=pointer]:
+          - img [ref=e56]
+    - generic [ref=e57]:
+      - complementary [ref=e58]:
+        - generic [ref=e59]:
+          - generic [ref=e60]:
+            - img [ref=e61]
+            - text: 策略信号
+          - generic [ref=e63]: 等待信号...
+        - separator [ref=e64]
+        - generic [ref=e65]:
+          - generic [ref=e66]: 微结构
+          - generic [ref=e67]: 等待中...
+        - separator [ref=e68]
+        - separator [ref=e69]
+        - generic [ref=e70]:
+          - generic [ref=e71]:
+            - img [ref=e72]
+            - text: 服务开关
+          - generic [ref=e74]:
+            - generic [ref=e77]:
+              - generic [ref=e78]: 富途行情
+              - generic [ref=e79]: Futu OpenD 连接 + 数据订阅
+            - generic [ref=e80]:
+              - generic [ref=e81]: 已停止
+              - button "启动" [ref=e82] [cursor=pointer]
+          - generic [ref=e83]:
+            - generic [ref=e86]:
+              - generic [ref=e87]: GEX 剖面
+              - generic [ref=e88]: Gamma 敞口计算 & 广播
+            - generic [ref=e89]:
+              - generic [ref=e90]: 已停止
+              - button "启动" [ref=e91] [cursor=pointer]
+          - generic [ref=e92]:
+            - generic [ref=e95]:
+              - generic [ref=e96]: 微观指标
+              - generic [ref=e97]: OFI / OBI / VPIN / CVD
+            - generic [ref=e98]:
+              - generic [ref=e99]: 已停止
+              - button "启动" [ref=e100] [cursor=pointer]
+        - separator [ref=e101]
+        - generic [ref=e102]:
+          - generic [ref=e103]:
+            - img [ref=e104]
+            - generic [ref=e106]: 复盘日
+          - textbox [ref=e107]: 2026-06-28
+          - generic [ref=e108]: ⚠️ 选定日期为周末非交易日，可能无法成功加载复盘数据
+          - button "AI 复盘" [disabled] [ref=e109]:
+            - img [ref=e110]
+            - text: AI 复盘
+          - button "企微测试" [disabled] [ref=e113]:
+            - img [ref=e114]
+            - text: 企微测试
+      - main [ref=e116]:
+        - generic [ref=e118]:
+          - img [ref=e119]
+          - text: 等待获取实时 0DTE 全链 GEX 剖面广播数据...
+        - generic [ref=e122]:
+          - generic [ref=e123]:
+            - generic [ref=e124]:
+              - img [ref=e125]
+              - heading "CVD 累计成交量偏差" [level=4] [ref=e127]
+            - generic [ref=e128]: 0K
+          - generic [ref=e130]:
+            - generic [ref=e131]: 买盘主导 ↑
+            - generic [ref=e132]: 卖盘主导 ↓
+      - generic [ref=e134]:
+        - generic [ref=e135]:
+          - button "逐笔" [ref=e136] [cursor=pointer]:
+            - img [ref=e137]
+            - text: 逐笔
+          - button "统计" [ref=e139] [cursor=pointer]:
+            - img [ref=e140]
+            - text: 统计
+        - generic [ref=e144]: 等待逐笔数据...
+      - generic [ref=e146]: 等待盘口数据...
+    - contentinfo [ref=e147]:
+      - button "收起 日志" [ref=e148] [cursor=pointer]:
+        - img [ref=e149]
+        - text: 收起 日志
+      - generic [ref=e152]:
+        - generic [ref=e153]:
+          - generic [ref=e154]:
+            - button "💻 系统主运行流" [ref=e155] [cursor=pointer]:
+              - img [ref=e156]
+              - text: 💻 系统主运行流
+            - button "📡 通讯/推送诊断流" [ref=e159] [cursor=pointer]:
+              - img [ref=e160]
+              - text: 📡 通讯/推送诊断流
+          - generic [ref=e161]:
+            - combobox [ref=e162] [cursor=pointer]:
+              - option "ALL LEVELS" [selected]
+              - option "INFO"
+              - option "WARN"
+              - option "ERROR"
+            - generic [ref=e163]:
+              - img [ref=e164]
+              - textbox "搜索日志内容..." [ref=e167]
+            - button "清空" [ref=e168] [cursor=pointer]:
+              - img [ref=e169]
+              - text: 清空
+        - generic [ref=e172]:
+          - generic [ref=e173]:
+            - generic [ref=e174]: "[08:39:22.151]"
+            - generic [ref=e175]: WARN
+            - generic [ref=e176]:
+              - img [ref=e177]
+              - text: <SYSTEM>
+            - generic [ref=e180]: Connecting to Server WebSocket at ws://localhost:8000/ws...
+          - generic [ref=e181]:
+            - generic [ref=e182]: "[08:39:22.152]"
+            - generic [ref=e183]: WARN
+            - generic [ref=e184]:
+              - img [ref=e185]
+              - text: <SYSTEM>
+            - generic [ref=e188]: Connecting to Server WebSocket at ws://localhost:8000/ws...
+          - generic [ref=e189]:
+            - generic [ref=e190]: "[08:39:22.172]"
+            - generic [ref=e191]: ERROR
+            - generic [ref=e192]:
+              - img [ref=e193]
+              - text: <SYSTEM>
+            - generic [ref=e196]: WebSocket disconnected. Retrying in 1.0s...
+    - generic [ref=e197]:
+      - generic [ref=e198]:
+        - generic [ref=e199]:
+          - generic [ref=e200]:
+            - img [ref=e201]
+            - heading "系统微观参数调优" [level=3] [ref=e204]
+          - button "关闭参数面板" [ref=e205] [cursor=pointer]:
+            - img [ref=e206]
+        - generic [ref=e209]:
+          - generic [ref=e210]:
+            - generic [ref=e211]:
+              - generic [ref=e212]: IV 采样频次区间
+              - generic [ref=e213]: 15min
+            - slider [ref=e214] [cursor=pointer]: "900"
+            - generic [ref=e215]: 后端轮询市场微观指标的间隔秒数，变更即时生效。
+          - generic [ref=e216]:
+            - generic [ref=e217]:
+              - generic [ref=e218]: VPIN 交易量分桶大小
+              - generic [ref=e219]: 50,000 股
+            - slider [ref=e220] [cursor=pointer]: "50000"
+            - generic [ref=e221]: 变更后自动重置 VPIN 分桶状态。
+          - generic [ref=e222]:
+            - generic [ref=e223]: 多代码监控管理
+            - generic [ref=e224]:
+              - textbox "E.g. US.TSLA, US.AAPL" [ref=e225]
+              - button "添加新交易标的" [ref=e226] [cursor=pointer]:
+                - img [ref=e227]
+            - generic [ref=e229]:
+              - generic [ref=e230]: US.QQQ
+              - generic [ref=e231]: CORE
+      - paragraph [ref=e233]: "* 100% 局限前端沙盒，无生产数据库写入污染。"

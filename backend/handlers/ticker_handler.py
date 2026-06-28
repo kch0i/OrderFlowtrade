@@ -34,34 +34,56 @@ class TickerHandler(TickerHandlerBase):
         self.ws = ws_broadcaster
         self.logger = logger
         
-        # 1. 累计成交量偏差 (CVD) 内存状态
-        self._current_cvd: float = 0.0
-        
+        # 1. 累计成交量偏差 (CVD) 内存状态 - 按标的独立维护
+        self._cvd: Dict[str, float] = {}  # keyed by ticker code
+
         # 2. VPIN 内存分桶状态机
         self.bucket_size: int = bucket_size
         self.num_buckets: int = num_buckets
-        
-        # 当前进行中(未填满)的 VPIN 桶状态
-        self._current_bucket_vol: float = 0.0
-        self._current_bucket_buy: float = 0.0
-        self._current_bucket_sell: float = 0.0
-        
-        # 已封好、固定容量 V 的历史桶双端队列 (保存 (V_buy, V_sell) 元组，最长为 N)
-        self._sealed_buckets: deque[Tuple[float, float]] = deque(maxlen=self.num_buckets)
+
+        # 当前进行中(未填满)的 VPIN 桶状态 - 按标的独立维护
+        self._bucket_vol: Dict[str, float] = {}  # keyed by ticker code
+        self._bucket_buy: Dict[str, float] = {}  # keyed by ticker code
+        self._bucket_sell: Dict[str, float] = {}  # keyed by ticker code
+
+        # 已封好、固定容量 V 的历史桶 - 按标的独立维护 (保存 (V_buy, V_sell) 元组，最长为 N)
+        self._sealed_buckets: Dict[str, deque] = {}  # keyed by ticker code
+
+        # 最新 VPIN 值 - 按标的独立维护
+        self._vpin: Dict[str, float] = {}  # keyed by ticker code
 
         # 在数据库中确保物理 Ticker 历史底表存在 (自愈/自建模式)
         self._ensure_ticker_history_table()
 
-    def reset_vpin_state(self) -> None:
+    def reset_vpin_state(self, ticker_code: Optional[str] = None) -> None:
         """
         重置 VPIN 内存分桶状态。
         当 bucket_size 被动态变更时调用，防止新/旧桶容量混合导致 VPIN 计算畸变。
+        输入:
+            ticker_code: 可选，标的代码。若提供则仅重置该标的的状态；若为 None 则重置所有标的。
         """
-        self._current_bucket_vol = 0.0
-        self._current_bucket_buy = 0.0
-        self._current_bucket_sell = 0.0
-        self._sealed_buckets.clear()
-        self.logger.info(f"[TICKER] VPIN state reset. New bucket_size={self.bucket_size}, num_buckets={self.num_buckets}.")
+        if ticker_code is not None:
+            self._bucket_vol.pop(ticker_code, None)
+            self._bucket_buy.pop(ticker_code, None)
+            self._bucket_sell.pop(ticker_code, None)
+            self._sealed_buckets.pop(ticker_code, None)
+            self._vpin.pop(ticker_code, None)
+            self._cvd.pop(ticker_code, None)
+            self.logger.info(
+                f"[TICKER] VPIN state reset for {ticker_code}. "
+                f"bucket_size={self.bucket_size}, num_buckets={self.num_buckets}."
+            )
+        else:
+            self._bucket_vol.clear()
+            self._bucket_buy.clear()
+            self._bucket_sell.clear()
+            self._sealed_buckets.clear()
+            self._vpin.clear()
+            self._cvd.clear()
+            self.logger.info(
+                f"[TICKER] VPIN state reset for all tickers. "
+                f"bucket_size={self.bucket_size}, num_buckets={self.num_buckets}."
+            )
 
     def _ensure_ticker_history_table(self) -> None:
         """确保在 DuckDB 中建立 cleaned ticker_history 物理表格"""
@@ -118,10 +140,11 @@ class TickerHandler(TickerHandlerBase):
             )
             return RET_ERROR, str(e)
 
-    def update_vpin_state(self, direction: str, vol: int) -> Optional[float]:
+    def update_vpin_state(self, ticker_code: str, direction: str, vol: int) -> Optional[float]:
         """
         VPIN 内存分桶状态机更新 (量能同步 Carry-over 精准截断分桶算法)
         输入:
+            ticker_code: 标的代码 (如 "US.QQQ")，用于区分不同标的的独立桶状态
             direction: 交易方向 ('BUY', 'SELL', 'NEUTRAL')
             vol: 交易股数
         输出:
@@ -135,58 +158,72 @@ class TickerHandler(TickerHandlerBase):
         else:  # NEUTRAL: 采用中性平分剃刀
             tick_buy, tick_sell = float(vol) / 2.0, float(vol) / 2.0
 
+        # 2. 读取当前标的的独立桶状态，若不存在则初始化
+        b_vol = self._bucket_vol.get(ticker_code, 0.0)
+        b_buy = self._bucket_buy.get(ticker_code, 0.0)
+        b_sell = self._bucket_sell.get(ticker_code, 0.0)
+        if ticker_code not in self._sealed_buckets:
+            self._sealed_buckets[ticker_code] = deque(maxlen=self.num_buckets)
+        sealed = self._sealed_buckets[ticker_code]
+
         remaining_tick_vol = float(vol)
 
         while remaining_tick_vol > 0.0:
             # 计算当前量桶距离被填满还差多少额度
-            space_left = self.bucket_size - self._current_bucket_vol
-            
+            space_left = self.bucket_size - b_vol
+
             # 安全防线：若 space_left <= 0，物理强制封桶重置 (防溢出)
             if space_left <= 0:
-                self._sealed_buckets.append((self._current_bucket_buy, self._current_bucket_sell))
-                self._current_bucket_vol = 0.0
-                self._current_bucket_buy = 0.0
-                self._current_bucket_sell = 0.0
+                sealed.append((b_buy, b_sell))
+                b_vol = 0.0
+                b_buy = 0.0
+                b_sell = 0.0
                 space_left = self.bucket_size
 
             if remaining_tick_vol < space_left:
                 # A. 当前 Ticker 未突破桶界限：直接塞入并累加
-                self._current_bucket_vol += remaining_tick_vol
+                b_vol += remaining_tick_vol
                 # 按比例分配买卖量
                 ratio = remaining_tick_vol / vol
-                self._current_bucket_buy += ratio * tick_buy
-                self._current_bucket_sell += ratio * tick_sell
+                b_buy += ratio * tick_buy
+                b_sell += ratio * tick_sell
                 remaining_tick_vol = 0.0
             else:
                 # B. 当前 Ticker 将当前桶彻底撑爆：进行精确分割与 Carry-over 溢出携带
                 ratio = space_left / vol
-                self._current_bucket_buy += ratio * tick_buy
-                self._current_bucket_sell += ratio * tick_sell
-                
+                b_buy += ratio * tick_buy
+                b_sell += ratio * tick_sell
+
                 # 封桶写入历史双端队列
-                self._sealed_buckets.append((self._current_bucket_buy, self._current_bucket_sell))
-                
+                sealed.append((b_buy, b_sell))
+
                 # 计算溢出携带部分
                 remaining_tick_vol -= space_left
                 tick_buy_left = (remaining_tick_vol / vol) * tick_buy
                 tick_sell_left = (remaining_tick_vol / vol) * tick_sell
-                
+
                 # 初始化开启全新 VPIN 桶
-                self._current_bucket_vol = 0.0
-                self._current_bucket_buy = 0.0
-                self._current_bucket_sell = 0.0
-                
+                b_vol = 0.0
+                b_buy = 0.0
+                b_sell = 0.0
+
                 # 扣减后的溢出部分作为下一次循环的基础
                 tick_buy, tick_sell = tick_buy_left, tick_sell_left
                 vol = remaining_tick_vol if remaining_tick_vol > 0 else 1.0
 
-        # 当已封好的历史量桶队列长度达到 N 时，计算最新的 VPIN
-        if len(self._sealed_buckets) == self.num_buckets:
+        # 3. 写回当前标的的独立桶状态
+        self._bucket_vol[ticker_code] = b_vol
+        self._bucket_buy[ticker_code] = b_buy
+        self._bucket_sell[ticker_code] = b_sell
+
+        # 4. 当已封好的历史量桶队列长度达到 N 时，计算最新的 VPIN
+        if len(sealed) == self.num_buckets:
             # VPIN = Sum(|V_buy_k - V_sell_k|) / (N * V)
-            v_sum = sum(abs(b - s) for b, s in self._sealed_buckets)
+            v_sum = sum(abs(b - s) for b, s in sealed)
             vpin_val = v_sum / (self.num_buckets * self.bucket_size)
+            self._vpin[ticker_code] = float(vpin_val)
             return float(vpin_val)
-        
+
         return None
 
     def process_ticker(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -245,10 +282,10 @@ class TickerHandler(TickerHandlerBase):
             else:  # NEUTRAL
                 cvd_inc = 0.0
             
-            self._current_cvd += cvd_inc
+            self._cvd[ticker_code] = self._cvd.get(ticker_code, 0.0) + cvd_inc
 
             # 3. VPIN 内存分桶状态机更新 (带中性暗盘 volume 平分)
-            vpin_calc = self.update_vpin_state(direction, vol)
+            vpin_calc = self.update_vpin_state(ticker_code, direction, vol)
             if vpin_calc is not None:
                 latest_vpin = vpin_calc
 
@@ -301,10 +338,12 @@ class TickerHandler(TickerHandlerBase):
                     # 强制时间戳对齐整秒，与 BookHandler OBI/OFI 写入合并于同一行
                     ts_aligned = latest_ts.replace(microsecond=0) if hasattr(latest_ts, 'replace') else latest_ts
                     conn.execute("""
-                        INSERT INTO micro_metrics_history (timestamp, ticker, vpin)
-                        VALUES (?, ?, ?)
-                        ON CONFLICT (timestamp, ticker) DO UPDATE SET vpin = excluded.vpin
-                    """, (ts_aligned, ticker_code, latest_vpin))
+                        INSERT INTO micro_metrics_history (timestamp, ticker, vpin, cvd, source)
+                        VALUES (?, ?, ?, ?, 'live')
+                        ON CONFLICT (timestamp, ticker) DO UPDATE SET
+                            vpin = excluded.vpin,
+                            cvd = excluded.cvd
+                    """, (ts_aligned, ticker_code, latest_vpin, float(self._cvd.get(ticker_code, 0.0))))
                     self.logger.info(f"[TICKER] 🎯 VPIN calculation triggered: {latest_vpin:.4f} at {latest_ts}.")
             except Exception as db_err2:
                 self.logger.error(
@@ -313,13 +352,15 @@ class TickerHandler(TickerHandlerBase):
                     f"Why: {str(db_err2)}\n"
                     f"Actionable Advice: Inspect table structure and lock concurrency."
                 )
+                raise db_err2
 
-        # 7. 安全更新共享内存状态，交付主事件循环统筹广播
+        # 7. 安全更新共享内存状态（按标的分桶），交付主事件循环统筹广播
         if latest_ts is not None:
             from backend.futu_manager import futu_manager
+            state = futu_manager.get_ticker_state(ticker_code)
             if latest_vpin is not None:
-                futu_manager.market_state["vpin"] = float(latest_vpin)
-            futu_manager.market_state["cvd"] = float(self._current_cvd)
+                state["vpin"] = float(latest_vpin)
+            state["cvd"] = float(self._cvd.get(ticker_code, 0.0))
 
         # 8. 广播逐笔成交明细 + CVD 到前端（订单流分析核心数据）
         if self.ws and not cleaned_df.empty:
@@ -333,7 +374,7 @@ class TickerHandler(TickerHandlerBase):
                 "payload": {
                     "code": ticker_code,
                     "ticks": ticks_for_frontend.tail(30).to_dict(orient="records"),
-                    "cvd": float(self._current_cvd)
+                    "cvd": float(self._cvd.get(ticker_code, 0.0))
                 }
             })
 

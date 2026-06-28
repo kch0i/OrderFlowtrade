@@ -179,11 +179,11 @@ class QuoteHandler(StockQuoteHandlerBase):
             }
             cleaned_rows.append(cleaned_row)
 
-            # 4. 安全更新共享内存状态，交付主事件循环统筹广播
-            if code == "US.QQQ":
-                from backend.futu_manager import futu_manager
-                futu_manager.market_state["spot_price"] = float(last_price)
-                futu_manager.market_state["timestamp"] = timestamp
+            # 4. 安全更新共享内存状态（按标的分桶），交付主事件循环统筹广播
+            from backend.futu_manager import futu_manager
+            state = futu_manager.get_ticker_state(code)
+            state["spot_price"] = float(last_price)
+            state["timestamp"] = timestamp
 
         if not cleaned_rows:
             return pd.DataFrame()

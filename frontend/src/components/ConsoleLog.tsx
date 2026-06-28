@@ -73,7 +73,7 @@ export const ConsoleLog: React.FC<ConsoleLogProps> = ({ logs, onClear }) => {
   };
 
   return (
-    <div className="bg-zinc-950/40 border border-white/10 rounded-xl backdrop-blur-md flex flex-col h-[400px] font-mono text-sm overflow-hidden shadow-[0_0_30px_rgba(0,0,0,0.6)]">
+    <div className="bg-zinc-950/40 border border-white/10 rounded-xl backdrop-blur-md flex flex-col h-full font-mono text-sm overflow-hidden shadow-[0_0_30px_rgba(0,0,0,0.6)]">
       {/* Console Top Header Controls */}
       <div className="bg-zinc-900/50 px-4 py-2 border-b border-white/5 flex flex-wrap justify-between items-center gap-3">
         <div className="flex gap-2">
@@ -142,7 +142,7 @@ export const ConsoleLog: React.FC<ConsoleLogProps> = ({ logs, onClear }) => {
               {getModuleIcon(log.module)}&lt;{log.module}&gt;
             </span>
             <span className="text-zinc-200 flex-1 break-all select-text font-mono leading-relaxed">{log.message}</span>
-            {log.traceData && (
+            {!!log.traceData && (
               <button 
                 onClick={() => handleTraceClick(log.traceData!)}
                 className="text-[11px] text-amber-400 hover:text-amber-300 font-bold bg-amber-500/10 hover:bg-amber-500/20 px-2 py-1 rounded border border-amber-500/20 hover:border-amber-400/40 cursor-pointer transition-all ml-2"

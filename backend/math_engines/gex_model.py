@@ -51,9 +51,9 @@ class GexModel:
     支持 0DTE 期权链代码正则提取、ATM 隐波偏置自适应修正、日内/模拟 GEX 曲线重绘与 Gamma 翻转零点高精度二分逼近搜索。
     """
     
-    # 匹配 Futu US Option 格式: US.QQQYYMMDDC/P行权价*1000
+    # 匹配 Futu US Option 格式: US.TICKERYYMMDDC/P行权价*1000
     # 例如: US.QQQ260626C450000 ➔ 看涨 (C), 提取行权价 450000 -> 450.0
-    OPTION_CODE_PATTERN = re.compile(r"^US\.QQQ\d{6}([CP])(\d+)$")
+    OPTION_CODE_PATTERN = re.compile(r"^US\.([A-Z]+)\d{6}([CP])(\d+)$")
 
     @classmethod
     def parse_strike_and_type(cls, option_code: str) -> Optional[Tuple[float, str]]:
@@ -72,7 +72,7 @@ class GexModel:
         if not match:
             return None
             
-        opt_type_char, strike_scaled_str = match.groups()
+        _, opt_type_char, strike_scaled_str = match.groups()
         opt_type = "CALL" if opt_type_char == "C" else "PUT"
         
         try:

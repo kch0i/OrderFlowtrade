@@ -61,11 +61,17 @@ class TestGexModelCalculations(unittest.TestCase):
         self.assertAlmostEqual(res_spaces[0], 450.0)
         self.assertEqual(res_spaces[1], "CALL")
 
-        # 4. 异常期权代码阻断
-        self.assertIsNone(GexModel.parse_strike_and_type("US.SPY260626C450000"))  # 标的错误
+        # 4. SPY 标的现可正确解析（regex 已通用化支持任意美股）
+        res_spy = GexModel.parse_strike_and_type("US.SPY260626C450000")
+        self.assertIsNotNone(res_spy)
+        self.assertAlmostEqual(res_spy[0], 450.0)
+        self.assertEqual(res_spy[1], "CALL")
+
+        # 5. 异常期权代码阻断
         self.assertIsNone(GexModel.parse_strike_and_type("US.QQQ260626X450000"))  # 类型字符错误
         self.assertIsNone(GexModel.parse_strike_and_type("invalid_code"))
         self.assertIsNone(GexModel.parse_strike_and_type(""))
+        self.assertIsNone(GexModel.parse_strike_and_type("HK.00700"))  # 非美股
 
         logger.info("[TEST_GEX_MODEL] Regex parsing test cases passed.")
 

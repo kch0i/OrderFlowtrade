@@ -82,7 +82,9 @@ export interface GexProfilePayload {
 
 // 市场微观结构指标 payload
 export interface MicroMetricsPayload {
+  ticker?: string;
   timestamp: string;
+  spotPrice?: number;  // 标的最新价（来自实时报价回调，收盘后为最后一笔价）
   ofi: number;
   ofiPercentile: number; // 0.00 ~ 1.00
   obi: number;
@@ -122,6 +124,8 @@ export interface LogPayload {
 // Hook 返回的 API 接口
 export interface UseWebSocketReturn {
   status: ConnectionStatus;
+  activeTicker: string;
+  setActiveTicker: (code: string) => void;
   ticker: TickerBroadcastPayload | null;
   orderBook: OrderBookPayload | null;
   gexProfile: GexProfilePayload | null;
@@ -138,10 +142,18 @@ export interface UseWebSocketReturn {
 
 export function useWebSocket(url: string): UseWebSocketReturn {
   const [status, setStatus] = useState<ConnectionStatus>('DISCONNECTED');
-  const [ticker, setTicker] = useState<TickerBroadcastPayload | null>(null);
-  const [orderBook, setOrderBook] = useState<OrderBookPayload | null>(null);
-  const [gexProfile, setGexProfile] = useState<GexProfilePayload | null>(null);
-  const [microMetrics, setMicroMetrics] = useState<MicroMetricsPayload | null>(null);
+  const [activeTicker, setActiveTicker] = useState<string>('US.QQQ');
+  // Per-ticker data stores
+  const [tickerByCode, setTickerByCode] = useState<Record<string, TickerBroadcastPayload>>({});
+  const [orderBookByCode, setOrderBookByCode] = useState<Record<string, OrderBookPayload>>({});
+  const [gexByCode, setGexByCode] = useState<Record<string, GexProfilePayload>>({});
+  const [microByCode, setMicroByCode] = useState<Record<string, MicroMetricsPayload>>({});
+  // Derived: active ticker's data
+  const ticker = tickerByCode[activeTicker] ?? null;
+  const orderBook = orderBookByCode[activeTicker] ?? null;
+  const gexProfile = gexByCode[activeTicker] ?? null;
+  const microMetrics = microByCode[activeTicker] ?? null;
+  // Shared state (not per-ticker)
   const [positions, setPositions] = useState<any[]>([]);
   const [stepper, setStepper] = useState<StepperPayload | null>(null);
   const [signals, setSignals] = useState<SignalPayload | null>(null);
@@ -193,18 +205,26 @@ export function useWebSocket(url: string): UseWebSocketReturn {
           pongTimerRef.current = null; // Received response, safely clear timeout
         }
         break;
-      case 'TICKER_BROADCAST':
-        setTicker(packet.payload);
+      case 'TICKER_BROADCAST': {
+        const tCode = packet.payload.code || 'US.QQQ';
+        setTickerByCode(prev => ({ ...prev, [tCode]: packet.payload }));
         break;
-      case 'ORDERBOOK_BROADCAST':
-        setOrderBook(packet.payload);
+      }
+      case 'ORDERBOOK_BROADCAST': {
+        const obCode = packet.payload.code || 'US.QQQ';
+        setOrderBookByCode(prev => ({ ...prev, [obCode]: packet.payload }));
         break;
-      case 'GEX_PROFILE_BROADCAST':
-        setGexProfile(packet.payload);
+      }
+      case 'GEX_PROFILE_BROADCAST': {
+        const gexTicker = packet.payload.ticker || 'US.QQQ';
+        setGexByCode(prev => ({ ...prev, [gexTicker]: packet.payload }));
         break;
-      case 'MICRO_METRICS_BROADCAST':
-        setMicroMetrics(packet.payload);
+      }
+      case 'MICRO_METRICS_BROADCAST': {
+        const mmTicker = packet.payload.ticker || 'US.QQQ';
+        setMicroByCode(prev => ({ ...prev, [mmTicker]: packet.payload }));
         break;
+      }
       case 'POSITION_INVENTORY_BROADCAST':
         setPositions(packet.payload);
         break;
@@ -331,6 +351,8 @@ export function useWebSocket(url: string): UseWebSocketReturn {
 
   return {
     status,
+    activeTicker,
+    setActiveTicker,
     ticker,
     orderBook,
     gexProfile,
