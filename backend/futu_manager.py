@@ -13,6 +13,7 @@ from futu import (
     OpenQuoteContext,
     OpenSecTradeContext as OpenTradeContext,  # 兼容 OpenTradeContext 别名
     SubType,
+    Session,
     RET_OK,
     RET_ERROR,
     SysNotifyHandlerBase
@@ -287,11 +288,14 @@ class FutuConnectionManager:
                     self.sub_timestamp_tracker[key] = time.time()
 
                     # 将同步阻塞的 subscribe 调用委派至独立线程，防止卡死主事件循环
+                    # extended_time + Session.ALL 确保夜盘/盘前/盘后数据也会被 OpenD 推送
                     ret, err = await asyncio.to_thread(
                         self.quote_ctx.subscribe,
                         code_list=[code],
                         subtype_list=[sub_type],
-                        is_first_push=True
+                        is_first_push=True,
+                        extended_time=True,
+                        session=Session.ALL
                     )
                     if ret == RET_OK:
                         logger.info(f"[Futu Sockets] [INFO] 成功恢复订阅: {code} -> {sub_name}")
@@ -320,11 +324,14 @@ class FutuConnectionManager:
         self.sub_timestamp_tracker[key] = time.time()
 
         # 将同步阻塞的 subscribe 委派至线程池，防止阻塞主事件循环
+        # extended_time + Session.ALL 确保夜盘/盘前/盘后数据也会被 OpenD 推送
         ret, err = await asyncio.to_thread(
             self.quote_ctx.subscribe,
             code_list=[code],
             subtype_list=[sub_type],
-            is_first_push=True
+            is_first_push=True,
+            extended_time=True,
+            session=Session.ALL
         )
         if ret == RET_OK:
             if code not in self.active_subscriptions:

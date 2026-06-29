@@ -368,12 +368,14 @@ class TickerHandler(TickerHandlerBase):
             # 转换时间列为字符串，避免 JSON 序列化报错
             if "time" in ticks_for_frontend.columns:
                 ticks_for_frontend["time"] = ticks_for_frontend["time"].astype(str)
+            # 将本批次全部清洗后的逐笔成交发送给前端（前端按 sequence 去重累加）
+            tick_dicts = ticks_for_frontend.tail(200).to_dict(orient="records")
             self.ws.broadcast({
                 "type": "TICKER_BROADCAST",
                 "timestamp": datetime.now().isoformat(),
                 "payload": {
                     "code": ticker_code,
-                    "ticks": ticks_for_frontend.tail(30).to_dict(orient="records"),
+                    "ticks": tick_dicts,
                     "cvd": float(self._cvd.get(ticker_code, 0.0))
                 }
             })

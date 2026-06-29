@@ -599,34 +599,26 @@ async def shutdown_event():
 #                      双核高频广播引擎 (Unified Analytics Engines)
 # =====================================================================
 
-def _is_market_hours() -> bool:
-    """判断当前美东时间是否在交易窗口内（盘前30分钟 ~ 收盘后30分钟）。"""
-    from datetime import timezone, timedelta
-    et = timezone(timedelta(hours=-5))  # 美东 EST（简化，未处理夏令时 EDT=-4）
-    now_et = datetime.now(et)
-    t = now_et.time()
-    # 周一至周五 09:00 ~ 16:30
-    if now_et.weekday() >= 5:
-        return False
-    return time(9, 0) <= t <= time(16, 30)
-
-
-_MARKET_SLEEP_SEC = 30  # 非交易时段休眠间隔
-
 
 async def metrics_calculation_loop():
     """
-    【双核之一】500ms 高频微观不平衡指标清洗、仿真计算与分位数归一化广播主循环。
+    【双核之一】高频微观不平衡指标清洗与分位数归一化广播主循环。
     遍历所有活跃标的，分别广播其 spot_price + OFI/OBI/VPIN/CVD。
+
+    数据真实性原则：
+    - 仅在 Futu 在线时读取 Handler 写入的共享内存真实指标并广播
+    - Futu 离线时休眠等待，不产生任何模拟/仿真数据
+    - 不限制交易时段 —— 夜盘/盘前/盘后只要 OpenD 推送真实数据就会广播
     """
-    logger.info("[METRICS_LOOP] [INFO] 500ms 市场微观结构计算广播协程已进入主循环。")
+    logger.info("[METRICS_LOOP] [INFO] 市场微观结构计算广播协程已进入主循环。")
     while True:
         try:
-            if not _is_market_hours():
-                await asyncio.sleep(_MARKET_SLEEP_SEC)
-                continue
-
             is_connected = (futu_manager.state == FutuState.CONNECTED)
+
+            # Futu 离线：休眠等待，不产生任何模拟数据
+            if not is_connected:
+                await asyncio.sleep(30)
+                continue
 
             # 拿到所有需要广播的标的列表
             broadcast_tickers = get_active_tickers()
@@ -634,83 +626,32 @@ async def metrics_calculation_loop():
             for ticker_code in broadcast_tickers:
                 state = futu_manager.get_ticker_state(ticker_code)
 
-                if is_connected:
-                    # 在线模式：读取 Handler 写入的真实指标（按标的独立）
-                    spot_price = state.get("spot_price", 450.25)
-                    ofi = state.get("ofi", 0.0)
-                    obi = state.get("obi", 0.0)
-                    vpin = state.get("vpin", 0.35)
-                    iv_shift = state.get("iv_shift", 1.0)
-                    cvd = state.get("cvd", 0.0)
-                else:
-                    # 离线仿真：仅对 US.QQQ 生成高保真蒙特卡洛数据
-                    if ticker_code != "US.QQQ":
-                        continue
-                    current_spot = state.get("spot_price", 450.25)
-                    new_spot = current_spot * (1.0 + np.random.normal(0.0, 0.0004))
-                    current_obi = state.get("obi", 0.0)
-                    new_obi = 0.85 * current_obi + np.random.normal(0.0, 0.1)
-                    new_obi = np.clip(new_obi, -1.0, 1.0)
-                    current_ofi = state.get("ofi", 0.0)
-                    new_ofi = 0.72 * current_ofi + np.random.normal(0.0, 6000.0)
-                    if np.random.random() < 0.06:
-                        new_ofi += np.random.choice([-1.0, 1.0]) * np.random.uniform(40000.0, 120000.0)
-                    current_vpin = state.get("vpin", 0.35)
-                    base_vpin = 0.22 + 0.18 * abs(new_obi) + 0.06 * min(1.0, abs(new_ofi) / 100000.0)
-                    new_vpin = 0.92 * current_vpin + 0.08 * base_vpin + np.random.normal(0.0, 0.012)
-                    new_vpin = np.clip(new_vpin, 0.05, 0.95)
-                    current_iv_shift = state.get("iv_shift", 1.0)
-                    new_iv_shift = 0.96 * current_iv_shift + 0.04 * 1.0 + np.random.normal(0.0, 0.003)
-                    new_iv_shift = np.clip(new_iv_shift, 0.7, 1.6)
-
-                    state["spot_price"] = float(new_spot)
-                    state["ofi"] = float(new_ofi)
-                    state["obi"] = float(new_obi)
-                    state["vpin"] = float(new_vpin)
-                    state["iv_shift"] = float(new_iv_shift)
-                    state["timestamp"] = datetime.now()
-
-                    spot_price = new_spot
-                    ofi = new_ofi
-                    obi = new_obi
-                    vpin = new_vpin
-                    iv_shift = new_iv_shift
-                    cvd = float(state.get("cvd", 0.0))
-
-                    # 仿真数据入库（带 source='simulated' 标记）
-                    try:
-                        timestamp = datetime.now().replace(microsecond=0)
-                        with db_provider.get_lock():
-                            conn = db_provider.get_connection()
-                            conn.execute("""
-                                INSERT INTO micro_metrics_history (timestamp, ticker, ofi, obi, vpin, iv_shift, source)
-                                VALUES (?, ?, ?, ?, ?, ?, 'simulated')
-                                ON CONFLICT (timestamp, ticker) DO UPDATE SET
-                                    ofi = excluded.ofi, obi = excluded.obi,
-                                    vpin = excluded.vpin, iv_shift = excluded.iv_shift
-                            """, (timestamp, ticker_code, ofi, obi, vpin, iv_shift))
-                    except Exception as dberr:
-                        logger.error(f"[SIMULATOR] DuckDB 仿真写入失败: {dberr}")
+                # 读取 Handler 写入的真实指标（按标的独立）
+                spot_price = state.get("spot_price", 450.25)
+                ofi = state.get("ofi", 0.0)
+                obi = state.get("obi", 0.0)
+                vpin = state.get("vpin", 0.35)
+                iv_shift = state.get("iv_shift", 1.0)
+                cvd = state.get("cvd", 0.0)
 
                 # 分位数归一化
                 ofi_pct = quantile_normalizer.get_percentile("ofi", ofi)
                 obi_pct = quantile_normalizer.get_percentile("obi", obi)
                 vpin_pct = quantile_normalizer.get_percentile("vpin", vpin)
 
-                # 在线模式下持久化 iv_shift
-                if is_connected:
-                    try:
-                        ts_now = datetime.now().replace(microsecond=0)
-                        with db_provider.get_lock():
-                            conn = db_provider.get_connection()
-                            conn.execute("""
-                                INSERT INTO micro_metrics_history (timestamp, ticker, iv_shift, source)
-                                VALUES (?, ?, ?, 'live')
-                                ON CONFLICT (timestamp, ticker) DO UPDATE SET
-                                    iv_shift = excluded.iv_shift
-                            """, (ts_now, ticker_code, iv_shift))
-                    except Exception:
-                        pass
+                # 持久化 iv_shift
+                try:
+                    ts_now = datetime.now().replace(microsecond=0)
+                    with db_provider.get_lock():
+                        conn = db_provider.get_connection()
+                        conn.execute("""
+                            INSERT INTO micro_metrics_history (timestamp, ticker, iv_shift, source)
+                            VALUES (?, ?, ?, 'live')
+                            ON CONFLICT (timestamp, ticker) DO UPDATE SET
+                                iv_shift = excluded.iv_shift
+                        """, (ts_now, ticker_code, iv_shift))
+                except Exception:
+                    pass
 
                 # 广播此标的的微结构指标
                 timestamp_str = datetime.now().isoformat()
@@ -738,6 +679,7 @@ async def metrics_calculation_loop():
             ofi = futu_manager.qqq_state.get("ofi", 0.0)
             obi = futu_manager.qqq_state.get("obi", 0.0)
             vpin = futu_manager.qqq_state.get("vpin", 0.35)
+            flip_point = futu_manager.qqq_state.get("gex_flip_point", spot_price)
 
             timestamp_str = datetime.now().isoformat()
             signals = signal_engine.evaluate(
@@ -780,6 +722,11 @@ async def metrics_calculation_loop():
             # 6. 特征矩阵提取 + 策略规则引擎评估
             if feature_matrix_engine and strategy_engine:
                 try:
+                    # 重新计算 US.QQQ 的分位数（循环中最后迭代的标的可能不是 QQQ）
+                    ofi_qqq_pct = quantile_normalizer.get_percentile("ofi", ofi)
+                    obi_qqq_pct = quantile_normalizer.get_percentile("obi", obi)
+                    vpin_qqq_pct = quantile_normalizer.get_percentile("vpin", vpin)
+
                     cvd_val = float(futu_manager.qqq_state.get("cvd", 0.0))
                     gex_list = []
                     if option_chain_df is not None and not option_chain_df.empty:
@@ -792,9 +739,9 @@ async def metrics_calculation_loop():
                         spot_price=spot_price,
                         flip_point=flip_point,
                         gex_profile=gex_list,
-                        ofi=ofi, ofi_percentile=ofi_pct,
-                        obi=obi, obi_percentile=obi_pct,
-                        vpin=vpin, vpin_percentile=vpin_pct,
+                        ofi=ofi, ofi_percentile=ofi_qqq_pct,
+                        obi=obi, obi_percentile=obi_qqq_pct,
+                        vpin=vpin, vpin_percentile=vpin_qqq_pct,
                         cvd=cvd_val
                     )
                     recs = strategy_engine.evaluate(matrix)
@@ -832,34 +779,6 @@ async def metrics_calculation_loop():
         # 动态读取配置中的采样间隔（秒），分钟级可调速
         sleep_sec = max(0.1, float(getattr(settings, 'IV_SAMPLING_INTERVAL_SEC', 900)))
         await asyncio.sleep(sleep_sec)
-
-
-def build_synthetic_option_chain(ticker_code: str, spot_price: float) -> pd.DataFrame:
-    """为任意美股标的生成合成 0DTE 期权链 DataFrame，用于离线 GEX 计算"""
-    ticker_symbol = ticker_code.split('.')[-1] if '.' in ticker_code else ticker_code
-    date_str = datetime.now().strftime('%y%m%d')
-
-    strike_min = round(spot_price * 0.90, -1)
-    strike_max = round(spot_price * 1.10, -1) + 1
-    strikes_arr = np.arange(strike_min, strike_max, 1.0)
-
-    rows = []
-    for strike in strikes_arr:
-        strike_int = int(strike * 1000)
-        for opt_type_char in ['C', 'P']:
-            option_code = f"US.{ticker_symbol}{date_str}{opt_type_char}{strike_int}"
-            rows.append({'option': option_code, 'strike': strike, 'type': 'CALL' if opt_type_char == 'C' else 'PUT'})
-
-    df = pd.DataFrame(rows)
-    if df.empty:
-        return df
-
-    s = df['strike'].values
-    df['open_interest'] = (100 + 25000 * np.exp(-0.5 * ((s - spot_price) / 25.0) ** 2)).astype(int)
-    iv_smirk = 0.18 + 0.002 * (spot_price - s) + 0.00008 * (s - spot_price) ** 2
-    df['iv'] = np.clip(iv_smirk, 0.08, 0.75)
-    df['T'] = 1.0 / (252.0 * 6.5)
-    return df
 
 
 def get_active_tickers() -> list:
@@ -944,96 +863,29 @@ async def compute_and_broadcast_gex_for_ticker(ticker_code: str, gex_model: GexM
 
                 return
 
-    # ── 离线模式：合成期权链 + GexModel 计算 ──
-    option_df = build_synthetic_option_chain(ticker_code, spot_price)
-    if option_df.empty:
-        return
-
-    # 使用 GexModel 计算 GEX 剖面
-    profile_df = gex_model.calculate_gex_profile(
-        option_chain_df=option_df,
-        spot_price=spot_price,
-        r=0.048, q=0.005,
-        iv_shift_factor=float(iv_shift)
-    )
-
-    if profile_df.empty:
-        return
-
-    # 分组汇总 per strike
-    grouped = profile_df.groupby("strike").agg(
-        callGex=("call_gex_m", "sum"),
-        putGex=("put_gex_m", "sum"),
-        totalGex=("total_gex_m", "sum"),
-        oi=("oi", "sum"),
-        iv=("iv", "mean")
-    ).reset_index()
-
-    for _, row in grouped.iterrows():
-        profile_items.append({
-            "strike": float(row["strike"]),
-            "callGex": float(row["callGex"]),
-            "putGex": float(row["putGex"]),
-            "totalGex": float(row["totalGex"]),
-            "oi": int(row["oi"]),
-            "iv": float(row["iv"])
-        })
-
-    # 寻找 Gamma Flip 零点
-    flip_point = spot_price
-    if len(profile_items) >= 2:
-        sorted_items = sorted(profile_items, key=lambda x: x["strike"])
-        for i in range(len(sorted_items) - 1):
-            if sorted_items[i]["totalGex"] * sorted_items[i + 1]["totalGex"] < 0:
-                a, b = sorted_items[i], sorted_items[i + 1]
-                flip_point = a["strike"] - a["totalGex"] * ((b["strike"] - a["strike"]) / (b["totalGex"] - a["totalGex"] + 1e-9))
-                break
-
-    state["gex_flip_point"] = float(flip_point)
-
-    # 广播 GEX 剖面
-    packet = {
-        "type": "GEX_PROFILE_BROADCAST",
-        "timestamp": datetime.now().isoformat(),
-        "payload": {
-            "ticker": ticker_code,
-            "spotPrice": spot_price,
-            "profile": profile_items
-        }
-    }
-    await ws_manager.broadcast_json(packet)
-
-    # 持久化 GEX 快照到 DuckDB（供回测使用）
-    if profile_items:
-        try:
-            db_now = datetime.now()
-            with db_provider.get_lock():
-                conn = db_provider.get_connection()
-                for item in profile_items:
-                    conn.execute("""
-                        INSERT INTO gex_profiles (timestamp, ticker, strike, call_gex, put_gex, total_gex)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT (timestamp, ticker, strike) DO UPDATE SET
-                            call_gex = excluded.call_gex,
-                            put_gex = excluded.put_gex,
-                            total_gex = excluded.total_gex
-                    """, (db_now, ticker_code, item["strike"], item["callGex"], item["putGex"], item["totalGex"]))
-        except Exception as dberr:
-            logger.error(f"[GEX_LOOP] [{ticker_code}] GEX DuckDB 写盘失败: {dberr}")
+    # QQQ 无 live API 数据或非 QQQ 标的：不产生合成/仿真数据，静默跳过
+    # GEX 数据仅来自官方 spxgexheatmap API，确保数据真实性
 
 
 async def gex_calculation_loop():
     """
-    【双核之二】2000ms 多标的期权 Gamma 风险敞口 (GEX) 拟合重构、Gamma 翻转零轴参考线逼近、与打包广播主循环
+    【双核之二】多标的期权 Gamma 风险敞口 (GEX) 拟合重构、Gamma 翻转零轴参考线逼近、与打包广播主循环。
+
+    数据真实性原则：
+    - 仅在 Futu 在线时从官方 spxgexheatmap API 获取真实 GEX 数据并广播
+    - Futu 离线时休眠等待，不产生任何合成数据
+    - 不限制交易时段 —— 夜盘/盘前/盘后均可获取和广播
     """
-    logger.info("[GEX_LOOP] [INFO] 2000ms 多标的 GEX 敞口计算广播协程已进入主循环。")
+    logger.info("[GEX_LOOP] [INFO] 多标的 GEX 敞口计算广播协程已进入主循环。")
     gex_model = GexModel()
 
     while True:
         try:
-            # 非交易时段休眠，不主动获取 GEX 数据
-            if not _is_market_hours():
-                await asyncio.sleep(_MARKET_SLEEP_SEC)
+            is_connected = (futu_manager.state == FutuState.CONNECTED)
+
+            # Futu 离线：休眠等待，不产生任何合成/仿真 GEX 数据
+            if not is_connected:
+                await asyncio.sleep(30)
                 continue
 
             for ticker_code in get_active_tickers():

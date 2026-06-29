@@ -7,15 +7,18 @@ interface TimesSalesTapeProps {
   compact?: boolean;
 }
 
-const MAX_TICKS = 50;
+const MAX_TAPE_ITEMS = 200;
 
 export const TimesSalesTape: React.FC<TimesSalesTapeProps> = ({ ticks, compact }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const prevCountRef = useRef(0);
 
   useEffect(() => {
-    if (containerRef.current) {
+    // 新数据进来 → 滚回顶部展示最新逐笔
+    if (containerRef.current && ticks && ticks.length > prevCountRef.current) {
       containerRef.current.scrollTop = 0;
     }
+    prevCountRef.current = ticks?.length ?? 0;
   }, [ticks]);
 
   if (!ticks || ticks.length === 0) {
@@ -38,8 +41,10 @@ export const TimesSalesTape: React.FC<TimesSalesTapeProps> = ({ ticks, compact }
     );
   }
 
-  const vols = ticks.map(t => t.volume);
-  const avgVol = vols.reduce((a, b) => a + b, 0) / vols.length;
+  // 接收到的数据已经是新→旧排序（父组件已 reverse），直接取前 MAX_TAPE_ITEMS
+  const displayTicks = ticks.slice(0, MAX_TAPE_ITEMS);
+  const vols = displayTicks.map(t => t.volume);
+  const avgVol = vols.reduce((a, b) => a + b, 0) / (vols.length || 1);
 
   const headerRow = (
     <div className="flex text-[11px] text-zinc-500 font-mono px-1 border-b border-zinc-800/50 pb-1 shrink-0">
@@ -52,7 +57,7 @@ export const TimesSalesTape: React.FC<TimesSalesTapeProps> = ({ ticks, compact }
 
   const tapeList = (
     <div ref={containerRef} className="flex flex-col overflow-y-auto flex-1 font-mono text-[13px] gap-0.5">
-      {ticks.slice(0, MAX_TICKS).map((t, i) => {
+      {displayTicks.map((t, i) => {
           const dir = t.ticker_direction || t.direction || 'NEUTRAL';
           const isBuy = dir === 'BUY';
           const isLarge = t.volume > avgVol * 3;

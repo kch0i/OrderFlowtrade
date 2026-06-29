@@ -6,43 +6,78 @@ import { DailyTradeStats } from './DailyTradeStats';
 
 interface TickerColumnProps {
   ticks: TickerTick[] | null;
-  tickerCode?: string;  // 当前活跃标的代码，切换时重置累计数据
+  tickerCode?: string;
 }
 
 type TabId = 'tape' | 'stats';
 
+/** 获取美东当日日期字符串 YYYY-MM-DD（兼容夏令时 EDT/EST） */
+const getTodayET = (): string =>
+  new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+
+interface TickerBucket {
+  accumulated: TickerTick[];
+  seen: Set<number>;
+  lastSeq: number;
+  lastDate: string;
+}
+
 export const TickerColumn: React.FC<TickerColumnProps> = ({ ticks, tickerCode }) => {
   const [activeTab, setActiveTab] = useState<TabId>('tape');
-  const accumulatedRef = useRef<TickerTick[]>([]);
-  const seenRef = useRef<Set<number>>(new Set());
-  const lastSeqRef = useRef<number>(0);
-  const lastTickerRef = useRef<string>('');
 
-  // 标的切换时清空累计数据，避免新旧标的的数据混合
-  if (tickerCode && tickerCode !== lastTickerRef.current) {
-    accumulatedRef.current = [];
-    seenRef.current = new Set();
-    lastSeqRef.current = 0;
-    lastTickerRef.current = tickerCode;
+  // 按标的独立维护累加桶：切换标的时缓存保留，切回时数据仍在
+  const bucketsRef = useRef<Record<string, TickerBucket>>({});
+
+  const code = tickerCode || 'UNKNOWN';
+
+  // 获取或创建当前标的的桶
+  const getBucket = (): TickerBucket => {
+    const b = bucketsRef.current;
+    if (!b[code]) {
+      b[code] = { accumulated: [], seen: new Set(), lastSeq: 0, lastDate: getTodayET() };
+    }
+    return b[code];
+  };
+
+  // 跨日自动清空（遍历所有标的的桶）
+  const todayET = getTodayET();
+  for (const key of Object.keys(bucketsRef.current)) {
+    const bucket = bucketsRef.current[key];
+    if (bucket.lastDate !== todayET) {
+      bucket.accumulated = [];
+      bucket.seen = new Set();
+      bucket.lastSeq = 0;
+      bucket.lastDate = todayET;
+    }
   }
 
-  // Accumulate ticks for daily stats (deduplicate by sequence)
+  // Accumulate ticks for the current ticker (deduplicate by sequence)
   if (ticks && ticks.length > 0) {
-    const lastSeq = lastSeqRef.current;
+    const bucket = getBucket();
     const newTicks = ticks.filter(t => {
-      if (t.sequence > lastSeq && !seenRef.current.has(t.sequence)) {
-        seenRef.current.add(t.sequence);
+      if (t.sequence > bucket.lastSeq && !bucket.seen.has(t.sequence)) {
+        bucket.seen.add(t.sequence);
         return true;
       }
       return false;
     });
     if (newTicks.length > 0) {
-      accumulatedRef.current = [...accumulatedRef.current, ...newTicks].slice(-5000);
-      lastSeqRef.current = Math.max(lastSeq, ...newTicks.map(t => t.sequence));
+      bucket.accumulated = [...bucket.accumulated, ...newTicks].slice(-10000);
+      bucket.lastSeq = Math.max(bucket.lastSeq, ...newTicks.map(t => t.sequence));
     }
   }
 
-  const accumulated = accumulatedRef.current;
+  const accumulated = getBucket().accumulated;
+
+  // Tape: 最近 500 条，新 → 旧（最新从顶部滚入）
+  const tapeTicks = accumulated.slice(-500).reverse();
+
+  // Stats: 仅保留当日（美东）成交记录
+  const todayTicks = accumulated.filter(t => {
+    const ts = String(t.time || '');
+    const datePart = ts.slice(0, 10);
+    return datePart === todayET;
+  });
 
   return (
     <div className="h-full flex flex-col bg-zinc-950/40 border border-white/10 rounded-xl backdrop-blur-md overflow-hidden">
@@ -75,9 +110,9 @@ export const TickerColumn: React.FC<TickerColumnProps> = ({ ticks, tickerCode })
       {/* Content area */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {activeTab === 'tape' ? (
-          <TimesSalesTape ticks={ticks} compact />
+          <TimesSalesTape ticks={tapeTicks} compact />
         ) : (
-          <DailyTradeStats ticks={accumulated} />
+          <DailyTradeStats ticks={todayTicks} />
         )}
       </div>
     </div>
